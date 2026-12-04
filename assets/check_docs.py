@@ -6,6 +6,8 @@ from pathlib import Path
 from urllib.parse import unquote
 
 MAX_BYTES = 40_000  # about 10,000 tokens: an agent that opens a larger file pays for much it does not need
+FILLED = ('AGENTS.md', 'docs/PROJECT.md', 'docs/RESEARCH.md')  # written from templates whose <slots> must be filled in
+SLOT = re.compile(r'<(?![a-z][\w-]*(?:\s+[\w-]+=|\s*/?>)|/|!|https?:|mailto:)[^<>\n]+>')
 
 
 def check(root):
@@ -24,6 +26,10 @@ def check(root):
                 fenced = not fenced
             if fenced:
                 continue
+            if path.relative_to(root).as_posix() in FILLED:
+                for slot in SLOT.findall(re.sub(r'`[^`]*`', '', line)):
+                    errors.append(f'{path.relative_to(root)}:{number}: template placeholder {slot} left in: '
+                                  'fill it in for this project or delete the line')
             for link in re.findall(r'\]\(([^)\s]+)\)', line):
                 target = unquote(link.split('#', 1)[0])
                 if target and not re.match(r'\w+:', target) and '<' not in target and not (path.parent / target).exists():

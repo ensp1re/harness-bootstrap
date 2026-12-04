@@ -39,6 +39,16 @@ TASK_ID = re.compile(r'F\d{3,}')
 RECORD = re.compile(rf'{TASKS}/F\d{{3,}}\.json')
 EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'  # git's empty tree, the base for repos without commits
 DEBUG_LEFTOVER = re.compile(r'console\.log\(|\bdebugger\b|breakpoint\(\)|pdb\.set_trace\(|binding\.pry|\bdbg!\(|\b(TODO|FIXME|XXX)\b')
+# Agents kept doing these although written rules forbade them, so `verify` refuses them in the lines a task adds.
+NARRATION = re.compile(r'^\s*(?:#|//|/\*|\*|--)\s+(?:step \d|(?:now|added|changed|updated|fixed|removed|replaced|refactored|moved)\b'
+                       r'|end (?:of )?\w+\s*$)|^\s*(?:#|//|/\*|--)\s*[-=*#~]{4,}', re.I)
+SILENCED = re.compile(r'type:\s*ignore|@ts-(?:ignore|nocheck|expect-error)|eslint-disable|#\s*noqa|pylint:\s*disable|//\s*nolint'
+                      r'|\b(?:it|describe|test)\.(?:only|skip)\(|\bx(?:it|describe)\(|@(?:pytest\.mark|unittest)\.skip\b|\bt\.Skip\(')
+BROAD_EXCEPT = r'\bexcept(?:\s+(?:Exception|BaseException)(?:\s+as\s+\w+)?)?\s*:'
+SWALLOWED = re.compile(BROAD_EXCEPT + r'\s*pass\b|\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}')
+NEW_TEST = re.compile(r'^\s*(?:async\s+)?def test\w*\(|^\s*(?:it|test)\(\s*[\'"`]|^\s*func Test\w*\(|#\[test\]|@Test\b')
+NOTES_DOC = re.compile(r'(?:^|[-_ .])(?:plans?|handoff|progress|summary|todo|notes|decisions?|adr|changes)(?:[-_ .]|$)', re.I)
+PROSE = ('.md', '.txt', '.rst', '.adoc')
 HOOKS = ('pre-commit', 'pre-push')
 HOOK_SCRIPT = '''#!/bin/sh
 # harness-bootstrap hook: git runs this file; the check itself is `harness.py hook {name}`
@@ -88,12 +98,12 @@ def changed_lines(root, base):
     return total
 
 
-def added_lines(root):
-    """(path, line number, text) for lines added since the last commit, untracked files included; None without git."""
+def added_lines(root, base='HEAD'):
+    """(path, line number, text) for lines added since commit `base`, untracked files included; None without git."""
     if git(root, 'rev-parse', '--is-inside-work-tree') is None:
         return None
     found, path, line_number = [], None, 0
-    diff = git(root, 'diff', 'HEAD', '--unified=0', '--no-color', '--no-ext-diff')
+    diff = git(root, 'diff', base, '--unified=0', '--no-color', '--no-ext-diff')
     for line in (diff or '').splitlines():
         if line.startswith('+++ '):
             path = line[6:] if line.startswith('+++ b/') else None
@@ -116,18 +126,52 @@ def added_lines(root):
     return found
 
 
-def debug_leftovers(root):
-    lines = added_lines(root)
+def code_lines(root, lines):
+    runner = Path(__file__).resolve()
+    return [(name, line_number, text) for name, line_number, text in lines
+            if not bookkeeping(name) and not name.endswith(PROSE) and (root / name).resolve() != runner]
+
+
+def careless_lines(root, lines):
+    """'path:line: reason: text' for added lines that `verify` and `wrapup` refuse."""
+    found, last = [], (None, 0, '')
+    for name, line_number, text in code_lines(root, lines):
+        debug = DEBUG_LEFTOVER.search(text) and not (
+            re.search(r'console\.log\(', text) and (set(Path(name).parts) & {'scripts', 'tests', 'test', '__tests__', 'bin'}
+                                                    or re.search(r'\.(test|spec)\.[^.]+$', name))
+            and not re.search(r'\bdebugger\b|breakpoint\(\)|pdb\.set_trace\(', text))
+        swallowed = SWALLOWED.search(text) or text.strip() == 'pass' and last[:2] == (name, line_number - 1) \
+            and re.fullmatch(r'\s*' + BROAD_EXCEPT + r'\s*', last[2])
+        reason = ('debug leftover' if debug else 'comment narrates the code or the change' if NARRATION.search(text)
+                  else 'silences a check or skips a test' if SILENCED.search(text)
+                  else 'catches every error and ignores it' if swallowed else None)
+        if reason:
+            found.append(f'{name}:{line_number}: {reason}: {shorten(text.strip(), 70)}')
+        last = (name, line_number, text)
+    return found
+
+
+def task_scan(root, task):
+    """What `verify` refuses in the lines and files a task added since it started; None without git."""
+    base = task['baseCommit']
+    lines = added_lines(root, base)
     if lines is None:
         return None
-    runner = Path(__file__).resolve()
-    return [f'{name}:{line_number}: {shorten(text.strip(), 70)}' for name, line_number, text in lines
-            if not bookkeeping(name) and not name.endswith(('.md', '.txt'))
-            and (root / name).resolve() != runner and DEBUG_LEFTOVER.search(text)
-            and not (re.search(r'console\.log\(', text) and
-                     (set(Path(name).parts) & {'scripts', 'tests', 'test', '__tests__', 'bin'}
-                      or re.search(r'\.(test|spec)\.[^.]+$', name))
-                     and not re.search(r'\bdebugger\b|breakpoint\(\)|pdb\.set_trace\(', text))]
+    problems = careless_lines(root, lines)
+    removed = [line[1:] for line in (git(root, 'diff', base, '--unified=0', '--no-color', '--no-ext-diff') or '').splitlines()
+               if line.startswith('-') and not line.startswith('---')]
+    # net count, so a test moved to another file is not a new one
+    tests = sum(1 for _, _, text in code_lines(root, lines) if NEW_TEST.search(text)) - sum(1 for text in removed if NEW_TEST.search(text))
+    limit = None if task.get('type') == 'test' else 1 if task.get('type') == 'fix' else len(task.get('acceptance') or [])
+    if limit is not None and tests > limit:
+        problems.append(f'{tests} new tests, and this task allows {limit}: '
+                        + ('a bug gets one regression test' if task.get('type') == 'fix' else 'one per acceptance line')
+                        + '. Keep the test that shows the behavior and delete the others')
+    new = (git(root, 'diff', '--name-only', '--diff-filter=A', '-z', base) or '') + '\0' + \
+        (git(root, 'ls-files', '--others', '--exclude-standard', '-z') or '')
+    problems += [f'{name}: new notes or plan document; put notes in `note {task["id"]}` and the reason for a change in its commit message'
+                 for name in sorted(set(new.split('\0'))) if name.endswith(PROSE) and NOTES_DOC.search(Path(name).name)]
+    return problems
 
 
 def uncommitted(root):
@@ -300,8 +344,8 @@ def validate_config(root, config):
         if not isinstance(check, dict):
             raise Refused(f'{CONFIG}: each check must be an object', 2)
         ident, argv = check.get('id'), check.get('argv')
-        if not isinstance(ident, str) or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]*', ident) or ident == 'keep':
-            raise Refused(f'{CONFIG}: invalid check id {ident!r} (keep is reserved)', 2)
+        if not isinstance(ident, str) or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]*', ident) or ident in ('keep', 'scan'):
+            raise Refused(f'{CONFIG}: invalid check id {ident!r} (keep and scan are reserved)', 2)
         if ident in seen:
             raise Refused(f'{CONFIG}: duplicate check {ident}', 2)
         seen.add(ident)
@@ -1481,6 +1525,12 @@ def cmd_verify(root, args):
                 keep_log.write_text(''.join(f'changed a must-not-change path: {hit}\n' for hit in hits), encoding='utf-8')
             results.append({'id': 'keep', 'outcome': 'failed' if hits else 'passed', 'exit': 1 if hits else 0,
                             'seconds': 0.0, 'log': keep_log.relative_to(root).as_posix() if hits else ''})
+    problems = task_scan(root, task) if task.get('baseCommit') else None
+    if problems:
+        scan_log = runs / f'{task["id"]}-{stamp}-scan.log'
+        scan_log.write_text(''.join(problem + '\n' for problem in problems), encoding='utf-8')
+        results.append({'id': 'scan', 'outcome': 'failed', 'exit': 1, 'seconds': 0.0,
+                        'log': scan_log.relative_to(root).as_posix()})
     after = state.file_digests()
     changed = sorted(name for name in set(before) | set(after) if before.get(name) != after.get(name))
     passed = not changed and all(result['outcome'] == 'passed' for result in results)
@@ -1536,7 +1586,7 @@ def parse_proof(items, task, checks=None, manual=False):
     proof = {}
     if checks is None:
         checks = [check['id'] for check in (task.get('evidence') or {}).get('checks', [])
-                  if check.get('outcome') == 'passed' and check.get('exit') == 0 and check['id'] != 'keep']
+                  if check.get('outcome') == 'passed' and check.get('exit') == 0 and check['id'] not in ('keep', 'scan')]
     if manual:  # outside review paths a line may rest on a command the agent ran, said plainly instead of pinned on a check
         checks = [*checks, 'manual']
     for item in items:
@@ -1954,7 +2004,8 @@ def review_step(state, task):
         else f'{risky[0]} is on a review path' if risky else 'the task asks for one'
     again = ' The earlier reviewer can check only what changed since.' if (task.get('evidence') or {}).get('review') else ''
     return (f'get an independent review ({why}): a reviewer that did not write the code reads `show {task["id"]}` '
-            f'and the diff, then records `review {task["id"]} --pass|--fail --summary "..."`.{again}')
+            f'and the diff, then records `review {task["id"]} --pass|--fail --summary "file:line: problem"`. It fails '
+            f'only for wrong behavior, a security or data problem, or proof that does not hold.{again}')
 
 
 def after_verify(state, task):
@@ -1963,7 +2014,9 @@ def after_verify(state, task):
     if needs_review(state, task) and not review_passed(state, task):
         first = f'record what proves each acceptance line, `verify {task["id"]} --proof "1=CHECK: what it showed"`, then ' if unproven else ''
         return first + review_step(state, task)
-    return f'commit, then `done {task["id"]}' + (' --proof "1=CHECK: what it showed"`' if unproven else '`')
+    pr = ('. The pull request takes its title and text from your commits: subject `type: what changed`, '
+          'body why and what changed') if delivery(state)['mode'] == 'pr' else ''
+    return f'commit, then `done {task["id"]}' + (' --proof "1=CHECK: what it showed"`' if unproven else '`') + pr
 
 
 def referenced_rows(root, refs):
@@ -2019,8 +2072,9 @@ def cmd_wrapup(root, args):
     stamp = now().replace('-', '').replace(':', '')
     results = [run_check(root, checks[check_id], runs / f'wrapup-{stamp}-{check_id}.log') for check_id in selected]
     found = [f'{result["id"]} {result["outcome"]} (log {result["log"]})' for result in results if result['outcome'] != 'passed']
-    leftovers = debug_leftovers(root)
-    found += [f'debug leftover {hit}' for hit in (leftovers or [])[:10]]
+    lines = added_lines(root)
+    leftovers = None if lines is None else careless_lines(root, lines)
+    found += (leftovers or [])[:10]
     pending = uncommitted(root) or []
     if pending and not args.note:
         found.append(f'{len(pending)} uncommitted paths and no --note explaining them')
@@ -2037,7 +2091,7 @@ def cmd_wrapup(root, args):
     for result in results:
         print('  ' + check_line(result))
     if leftovers is None:
-        print('debug leftovers were not checked: this is not a git repository')
+        print('added lines were not checked: this is not a git repository')
     if pending:
         print('uncommitted: ' + ', '.join(pending[:5]) + (' ...' if len(pending) > 5 else ''))
     for problem in found:

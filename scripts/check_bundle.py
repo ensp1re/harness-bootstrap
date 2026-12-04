@@ -10,7 +10,7 @@ root = Path(__file__).resolve().parents[1]
 errors = []
 REQUIRED = ('SKILL.md', 'assets/harness.py', 'assets/agents-block.md', 'assets/templates/PROJECT.md.tmpl',
             'assets/templates/RESEARCH.md.tmpl', 'references/discovery.md', 'references/harness.md',
-            'scripts/bootstrap.py', 'tests/test_harness.py', 'tests/test_audit.py', 'assets/workflow.md', 'assets/check_docs.py')
+            'scripts/bootstrap.py', 'tests/test_harness.py', 'tests/test_audit.py', 'assets/check_docs.py', 'assets/templates/AGENTS.md.tmpl')
 
 for name in REQUIRED:
     if not (root / name).is_file():
@@ -27,14 +27,6 @@ if not description or len(description) > 1024 or '<' in description or '>' in de
 if len(skill.splitlines()) > 500:
     errors.append('SKILL.md: keep the body under 500 lines')
 
-for path in sorted((root / 'assets/skills').glob('*/SKILL.md')):
-    text = path.read_text(encoding='utf-8')
-    front = re.match(r'^---\nname: (.+)\ndescription: (.+)\n---\n', text)
-    if not front or front.group(1) != path.parent.name:
-        errors.append(f'{path.relative_to(root)}: frontmatter needs name (the folder name) and description')
-    elif len(front.group(2)) > 1024 or '<' in front.group(2) or '>' in front.group(2):
-        errors.append(f'{path.relative_to(root)}: description must be 1-1024 characters without angle brackets')
-
 for name in [str(path.relative_to(root)) for folder in ('assets', 'scripts', 'tests') for path in (root / folder).rglob('*.py')]:
     try:
         compile((root / name).read_text(encoding='utf-8'), name, 'exec')
@@ -48,7 +40,7 @@ if not commands:
 block = (root / 'assets/agents-block.md').read_text(encoding='utf-8')
 if not block.startswith('<!-- harness:start') or not block.rstrip().endswith('<!-- harness:end -->'):
     errors.append('assets/agents-block.md: must start and end with the harness markers')
-for name in ('assets/workflow.md', 'assets/agents-block.md', 'references/harness.md', 'SKILL.md', 'references/discovery.md'):
+for name in ('assets/agents-block.md', 'references/harness.md', 'SKILL.md', 'references/discovery.md'):
     for command in re.findall(r'`([a-z]+) (?:ID|F0|"|<)', (root / name).read_text(encoding='utf-8')):
         if commands and command not in commands and command not in {'grep', 'python3', 'note'} | commands:
             errors.append(f'{name}: documents unknown runner command {command!r}')
@@ -59,10 +51,9 @@ for path in root.rglob('*.md'):
     for link in re.findall(r'\]\(([^)\s]+)\)', path.read_text(encoding='utf-8')):
         if '://' in link or link.startswith(('#', 'mailto:')) or '<' in link:
             continue
-        # These assets are installed at different destinations; fixture probes check their live links.
-        if path.relative_to(root).as_posix() in ('assets/agents-block.md', 'assets/workflow.md'):
-            if path.name == 'agents-block.md' and link == 'docs/workflow.md':
-                continue
+        # The AGENTS template is installed at the repository root; fixture probes check its live link.
+        if path.relative_to(root).as_posix() == 'assets/templates/AGENTS.md.tmpl' and link == 'docs/PROJECT.md':
+            continue
         if not (path.parent / link.split('#')[0]).exists():
             errors.append(f'{path.relative_to(root)}: broken link {link}')
 

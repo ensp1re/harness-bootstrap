@@ -6,7 +6,7 @@ description: Turn a project idea, a written spec, or an existing repository into
 
 The result: a fresh agent session in the repository runs one command, learns what to do next, finishes one task end to end with proof, delivers it through a pull request, with merge authorization kept separate, and leaves state the next session can trust. Bootstrap ends with the project defined, the harness installed and delivered, a new project initialized, and the next tasks queued. Build product features only if the user asked for that as well.
 
-A bootstrapped repository gets: `AGENTS.md` (project notes plus the harness block), `docs/PROJECT.md`, `docs/RESEARCH.md` when research ran, `docs/tasks/` (one file per task), `docs/config.json` and `docs/workflow.md`, the runner `scripts/harness.py`, and coding skills in `.agents/skills/` (with `--claude`, linked into `.claude/skills/`). Details: [references/harness.md](references/harness.md).
+A bootstrapped repository gets: `AGENTS.md` (project notes plus the harness block), `docs/PROJECT.md`, `docs/RESEARCH.md` when research ran, `docs/tasks/` (one file per task), `docs/config.json`, and the runner `scripts/harness.py`. Details: [references/harness.md](references/harness.md).
 
 `<skill>` below means the directory that contains this file.
 
@@ -25,11 +25,13 @@ If `python3` is missing, stop and report it as a blocker with the install comman
 
 ## 2. Discover
 
-In Idea and Feature modes, and for Existing code when the requested work is not defined yet, read [references/discovery.md](references/discovery.md) and follow it. Skip it for Spec and Rerun unless the request changes what the product should do. It sets the research depth from uncertainty and stakes, the budget, when to stop, and when to ask the user. Ask at most 3 questions, once, each with a recommended default. The stack is your decision, recorded with its reason, not a question.
+In Idea and Feature modes, and for Existing code when the requested work is not defined yet, read [references/discovery.md](references/discovery.md) and follow it. Skip it for Spec and Rerun unless the request changes what the product should do. It sets the research depth from uncertainty and stakes, the budget, when to stop, and when to ask the user. Ask at most 3 questions, once, each with a recommended default. The stack is your decision, written in the AGENTS.md Stack line, not a question.
 
 ## 3. Define
 
-Write `docs/PROJECT.md` from [the template](assets/templates/PROJECT.md.tmpl), and `docs/RESEARCH.md` from [its template](assets/templates/RESEARCH.md.tmpl) when research ran. Delete empty sections. PROJECT.md is the canonical decision register. Keep IDs unique; other docs link to its decisions. Distinguish implemented behavior from planned requirements. Delete the RESEARCH link when no research file exists. Do not copy research text or restate the request: add a D- row only for a choice someone could reasonably make differently.
+Write `docs/PROJECT.md` from [the template](assets/templates/PROJECT.md.tmpl), and `docs/RESEARCH.md` from [its template](assets/templates/RESEARCH.md.tmpl) when research ran. Fill in or delete every `<slot>`: the docs check fails on one left behind. Delete empty sections and the RESEARCH link when no research file exists. Keep IDs unique. Do not copy research text or restate the request.
+
+There is no decision log. A choice the code, a test or the config enforces needs no text. A product choice becomes an R- row or a Scope line. The stack goes in the AGENTS.md Stack line. The reason for a change goes in its commit message, where the pull request picks it up.
 
 Each requirement is one observable behavior with Given/When/Then acceptance, concrete values, and the check that will prove it. Those acceptance lines become the task's definition of done. Write `docs/ARCHITECTURE.md` only for two or more deployable parts, or boundaries the code will not show.
 
@@ -49,7 +51,7 @@ Each requirement is one observable behavior with Given/When/Then acceptance, con
 2. Put the checks in `docs/config.json` (see "Checks" in references/harness.md). Take commands from package scripts, Makefile, and CI. Required checks are the fast regression suite. Give a check `"paths"` (globs of every file it reads, manifests and lockfiles included) when its result depends only on those files: `verify` then skips it for changes that touch none of them and does not run it again while they are unchanged. Leave `paths` off integration and environment-dependent checks. A task names a check with `--check` only when the required checks do not prove it; do not create a test per task. Web interfaces get a browser smoke test, unless project rules forbid the tooling: then use HTTP-level tests and record the gap as an A- row. Use dynamic ports for parallel browser fixtures. Mark a startup smoke check `"wrapup": true` so every session end proves the app still starts; `wrapup` runs nothing else. Mark the fast checks that only read files (format check, lint, typecheck) `"precommit": true`; the pre-commit hook runs them before every commit. CI installs the same dependencies and reads that same registry: on a pull request it runs `python3 scripts/harness.py check --since origin/<base>` (fetch the base branch first), which skips checks whose `paths` the change does not touch; on a push to the base branch it runs `python3 scripts/harness.py check`, the whole set. Cache dependencies only, not integration-test outcomes. Use `cwd` and an explicit package script; missing scripts must fail.
 3. Delivery: `install` writes `"delivery": {"mode": "pr", ...}`. Every finished task ships through a pull request; `done` waits for the owner to merge unless `delivery.autoMerge: true` was explicitly authorized, and pushes to the base branch are blocked (see "Delivery" in references/harness.md). Check `gh auth status --active`; a missing or logged-out `gh` is a delivery blocker to report. Recommend branch protection for the base branch in the GitHub settings; changing it is the user's decision. Use `"mode": "local"` only when the user wants no pull requests. Ask the user once whether agents may commit, push and open pull requests without asking each time; record a yes as `"autoPublish": true`, so `status` tells every session.
 4. Review paths: put in `"review": {"paths": [...]}` the globs where a wrong change is costly or cannot be undone by a revert: money movement, auth and permissions, secrets, migrations and data deletion, public API or SDK formats, input parsing at trust boundaries, CI and deploy config, `scripts/harness.py` and `docs/config.json`. Leave out everything else; line count is not a reason.
-5. Above the harness block in `AGENTS.md`, write the project part in at most 40 lines; in a repository with several packages, put each package's rules in that package's own `AGENTS.md`, so an agent loads only the nearest one. The project part holds: purpose in one line, setup, dev, and run commands, and project rules the code does not show. Leave existing instructions as they are. Link to PROJECT.md instead of copying it. No generic advice.
+5. Above the harness block in `AGENTS.md`, fill in [the AGENTS template](assets/templates/AGENTS.md.tmpl) for this project, in plain words and at most 40 lines. Keep only rules an agent would break without being told; delete the rest. In a repository with several packages, put each package's rules in that package's own `AGENTS.md`, so an agent loads only the nearest one. When `AGENTS.md` already exists, keep its text and add only what is missing.
 6. Queue the tasks: `python3 scripts/harness.py add "<behavior>" --type feat --accept "..." --after F00n --ref R-n`, adding `--keep` and `--check` where step 4 and this step say. Never write the files in `docs/tasks/` by hand.
 
 ## 6. Deliver the harness and initialize
@@ -59,7 +61,7 @@ Commit and publish only within the user’s authorization. Creating a repository
 - **New project, or no GitHub remote yet, with repository creation and push authorized:**
   ```sh
   git init -b main                                      # only when there is no repository yet
-  git add AGENTS.md docs scripts/harness.py .agents .gitignore   # plus CLAUDE.md and .claude/skills when created
+  git add AGENTS.md docs scripts/harness.py scripts/check-docs.py .gitignore   # plus CLAUDE.md when created
   git commit -m "chore: add agent harness"
   HARNESS_BASE_PUSH=1 gh repo create <folder name> --private --source . --remote origin --push
   ```
@@ -67,7 +69,7 @@ Commit and publish only within the user’s authorization. Creating a repository
 - **Existing repository with an origin base branch:** deliver the harness through a pull request:
   ```sh
   git switch -c chore/agent-harness
-  git add AGENTS.md docs scripts/harness.py .agents .gitignore   # plus CLAUDE.md and .claude/skills when created
+  git add AGENTS.md docs scripts/harness.py scripts/check-docs.py .gitignore   # plus CLAUDE.md when created
   git commit -m "chore: add agent harness"
   git push -u origin chore/agent-harness
   gh pr create --base <base> --title "chore: add agent harness" --body "<what bootstrap set up>"
@@ -76,7 +78,7 @@ Commit and publish only within the user’s authorization. Creating a repository
   ```
   Run `python3 scripts/harness.py check` and record the baseline. Queue fixes for unrelated failures. Confirm GitHub reports MERGED before continuing work that depends on the harness reaching the base branch.
 
-A new project's F001 then runs through the installed `docs/workflow.md` task loop like every later task: `start F001` creates its branch, and `done F001 --proof ...` opens its pull request and waits for checks and an authorized merge.
+A new project's F001 then runs through the task loop like every later task, following what `status` prints: `start F001` creates its branch, and `done F001 --proof ...` opens its pull request and waits for checks and an authorized merge.
 
 If tools cannot be installed (no network, missing runtime), do not start F001: leave it ready and report why. Prove a new check by running its command directly. If blocked, preserve the actual task state and report the blocker. Do not reset evidence or weaken authorization just to finish bootstrap.
 
@@ -93,12 +95,12 @@ Report briefly:
 - the queue and its next task;
 - anything unverified or blocked.
 
-Stop here unless the user also asked you to build. If they did, follow the installed `docs/workflow.md` task loop.
+Stop here unless the user also asked you to build. If they did, run `python3 scripts/harness.py status` and follow it.
 
 ## Rules that prevent known failures
 
 - Never invent facts, check results, or links. Unknowns become A- or Q- rows.
-- One home for each kind of state: tasks, evidence and notes in `docs/tasks/` through the runner, product decisions in PROJECT.md, check and delivery settings in `docs/config.json`. Do not create plan, handoff, status, or changelog documents.
+- One home for each kind of state: tasks, evidence and notes in `docs/tasks/` through the runner, requirements and open questions in PROJECT.md, check and delivery settings in `docs/config.json`. Do not create plan, handoff, status, decision or changelog documents; inside a task, `verify` refuses new ones.
 - Never overwrite user content. Edit existing docs surgically.
 - After the harness commit, the base branch changes only through merged pull requests.
 - Research subagents only for tier 3, on separate topics. One agent writes the docs and runs the harness.

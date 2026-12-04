@@ -1,9 +1,6 @@
 <!-- harness:start (installed by harness-bootstrap; keep project notes outside these markers) -->
-## Harness
+## How to work here
 
-Run `python3 scripts/harness.py status` before anything else in a session, including after a restart.
-Follow [the task workflow](docs/workflow.md). Use `show ID` for acceptance, checks, proof and next steps.
-Checks, review paths and delivery settings live in `docs/config.json`; edit tasks through the runner.
-Before writing, changing, debugging, testing or reviewing code, read the matching skill in `.agents/skills/`.
-Stay within the user's scope. `status` says which delivery steps need approval.
+1. Start every session with `python3 scripts/harness.py status`. It shows the current task and the next step. `COMMAND -h` shows the options.
+2. Do only what the user asked. `status` says which steps need the user's approval.
 <!-- harness:end -->
