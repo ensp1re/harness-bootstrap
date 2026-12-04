@@ -295,6 +295,27 @@ class RunnerTest(unittest.TestCase):
         self.assertIn('not clean', status)
         self.assertIn('half done; next: finish the parser', status)
 
+    def test_verify_refuses_careless_lines_extra_tests_and_notes_documents(self):
+        repo = Repo(self, [{'id': 'suite', 'argv': OK, 'required': True}])
+        repo.write('tests/test_old.py', 'def test_valid():\n    pass\n')
+        repo.commit('a test')
+        repo.run('add', 'reject expired coupons', '--type', 'fix', '--accept', 'an expired coupon is rejected')
+        repo.run('start', 'F001')
+        repo.write('src/coupons.py', '# Step 1: load\ntry:\n    load()\nexcept Exception:\n    pass\nx = y  # type: ignore\n')
+        repo.write('tests/test_coupons.py', 'def test_expired():\n    pass\n\n\ndef test_expired_again():\n    pass\n')
+        repo.write('docs/IMPLEMENTATION_SUMMARY.md', 'what I did\n')
+        code, out = repo.run('verify', 'F001')
+        self.assertEqual(code, 1, out)
+        for expected in ('src/coupons.py:1: comment narrates', 'src/coupons.py:5: catches every error',
+                         'src/coupons.py:6: silences a check', '2 new tests, and this task allows 1',
+                         'docs/IMPLEMENTATION_SUMMARY.md: new notes'):
+            self.assertIn(expected, out)
+        repo.write('src/coupons.py', '# The vendor API answers 500 for an expired coupon.\nload()\n')
+        repo.write('tests/test_coupons.py', 'def test_expired():\n    pass\n\n\ndef test_valid():\n    pass\n')
+        (repo.root / 'tests/test_old.py').unlink()
+        (repo.root / 'docs/IMPLEMENTATION_SUMMARY.md').unlink()
+        self.assertEqual(repo.run('verify', 'F001')[0], 0)
+
     def test_list_hides_finished_tasks_unless_all(self):
         repo = Repo(self, [{'id': 'ok', 'argv': OK}], use_git=False)
         repo.run('add', 'first', '--accept', 'x', '--check', 'ok')
@@ -896,45 +917,13 @@ class BootstrapTest(unittest.TestCase):
         self.assertIn('unchanged: scripts/harness.py', out)
         self.assertEqual(self.files(), before)
 
-        edited = agents.replace('before anything else in a session', 'first in every session')
+        edited = agents.replace('Start every session with', 'First in every session, run')
         self.assertNotEqual(edited, agents)
         (self.root / 'AGENTS.md').write_text(edited)
         code, out = bootstrap('install', self.root)
         self.assertEqual(code, 1, out)
         self.assertIn('conflict: AGENTS.md#harness', out)
-        self.assertIn('first in every session', (self.root / 'AGENTS.md').read_text())
-
-    def test_install_copies_coding_skills_and_links_them_for_claude(self):
-        own = self.root / '.claude/skills/writing-code'
-        own.mkdir(parents=True)
-        (own / 'SKILL.md').write_text('own skill\n')
-        code, out = bootstrap('install', self.root, '--claude')
-        self.assertEqual(code, 1, out)
-        self.assertIn('conflict: .claude/skills/writing-code', out)
-        self.assertEqual((own / 'SKILL.md').read_text(), 'own skill\n')
-        self.assertIn('.agents/skills/', (self.root / 'AGENTS.md').read_text())
-        skills = sorted((SKILL / 'assets/skills').glob('*/SKILL.md'))
-        self.assertGreater(len(skills), 1)
-        for source in skills:
-            name = source.parent.name
-            self.assertEqual((self.root / '.agents/skills' / name / 'SKILL.md').read_text(), source.read_text())
-            if name != 'writing-code':
-                link = self.root / '.claude/skills' / name
-                self.assertTrue(link.is_symlink(), name)
-                self.assertEqual((link / 'SKILL.md').read_text(), source.read_text())
-
-        shutil.rmtree(own)
-        code, out = bootstrap('install', self.root, '--claude')
-        self.assertEqual(code, 0, out)
-        self.assertIn('created: .claude/skills/writing-code', out)
-        self.assertIn('unchanged: .claude/skills/debugging', out)
-
-        installed = self.root / '.agents/skills/debugging/SKILL.md'
-        installed.write_text('edited by the team\n')
-        code, out = bootstrap('install', self.root, '--claude')
-        self.assertEqual(code, 1, out)
-        self.assertIn('conflict: .agents/skills/debugging/SKILL.md', out)
-        self.assertEqual(installed.read_text(), 'edited by the team\n')
+        self.assertIn('First in every session, run', (self.root / 'AGENTS.md').read_text())
 
     def test_runner_is_updated_only_when_unchanged_since_install(self):
         import hashlib

@@ -33,22 +33,22 @@ Prefer primary sources: official docs, laws, pricing pages, repositories, the pr
 
 ## 4. Ask the user once
 
-After the first broad round, ask at most 3 questions, in this priority: scope, then legal, privacy or safety, then user experience, then technical. Each question gives 2–4 options, marks one as recommended, and says what each option changes. Ask before researching only when the idea could mean two different products. Do not ask about the stack unless the user has a constraint: choose it and record it as an `agent default` decision.
+After the first broad round, ask at most 3 questions, in this priority: scope, then legal, privacy or safety, then user experience, then technical. Each question gives 2–4 options, marks one as recommended, and says what each option changes. Ask before researching only when the idea could mean two different products. Do not ask about the stack unless the user has a constraint: choose it and write it in the AGENTS.md Stack line.
 
-If there is no answer, or you run unattended: a non-blocking question uses its default, recorded as a D- row. A blocking question becomes a task "Answer Q-n" that you `block` with the reason, and the tasks that need the answer list it in `--after`.
+If there is no answer, or you run unattended: a non-blocking question keeps its Q- row with the default in use. A blocking question becomes a task "Answer Q-n" that you `block` with the reason, and the tasks that need the answer list it in `--after`.
 
 ## 5. Turn findings into the definition
 
 - **Scope.** First-release items are R- rows. Every exclusion cites the ID that justifies it.
 - **Requirements.** One observable behavior each, with Given/When/Then acceptance using concrete values, the check that proves it (unit, e2e, or "manual: who"), and the IDs it is based on. Words like fast, easy, or useful need a number or an example.
-- **Architecture.** Keep an existing stack. For a new project pick the most common, well-supported stack that meets the R- rows and constraints, and record it as a D- row naming the alternatives.
+- **Architecture.** Keep an existing stack. For a new project pick the most common, well-supported stack that meets the R- rows and constraints, and write it in the AGENTS.md Stack line.
 - **Tasks.** Each task carries `--ref` with its R- (or A-) IDs, and its acceptance lines come from those rows. A value test that needs no code (a manual pilot, a shared landing page) goes into the report and an A- row owned by the user, not into the queue, unless code tasks wait for its result.
 
 ## 6. Reopen
 
-Reopen discovery when an A- row fails, the user changes a decision, implementation contradicts a V- row, or a legal or price fact is older than 6 months at release. Mark the row (`invalid`, or a new D- row that replaces the old one), find what depends on it with `grep -n` on PROJECT.md and the runner's `list`, and update the affected R- rows and tasks as docs/workflow.md describes. Research only the changed topic, with one round of the original tier's budget.
+Reopen discovery when an A- row fails, the user changes a requirement, implementation contradicts a V- row, or a legal or price fact is older than 6 months at release. Mark the A- row `invalid` or rewrite the R- row, find what depends on it with `grep -n` on PROJECT.md and the runner's `list`, and update the affected R- rows and tasks with the runner's `edit`, `reopen` and `drop`. Research only the changed topic, with one round of the original tier's budget.
 
 ## 7. New features and questions during a task
 
 - **A large or unclear new feature on a bootstrapped repository** (Feature mode): run sections 1–5 for that feature only. Choose the tier from the feature's own uncertainty and stakes, not the whole product's. Add its R- rows next to the existing ones and queue its tasks.
-- **A question that comes up in the middle of a task:** the installed workflow allows one short round (at most 5 searches) without leaving the task. A bigger question, or one only the user can answer, blocks the task and goes to Feature mode or to the user.
+- **A question that comes up in the middle of a task:** one short round (at most 5 searches) is fine without leaving the task. A bigger question, or one only the user can answer, blocks the task and goes to Feature mode or to the user.

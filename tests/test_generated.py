@@ -52,10 +52,13 @@ class GeneratedProbe(unittest.TestCase):
                 self.assertEqual(json.loads((root / 'docs/config.json').read_text())['delivery']['mode'], 'local')
             self.assertEqual(run('check').returncode, 0)
             (root / 'docs/other.md').write_text('| D-1 | conflicting decision |\n[broken](missing.md)\n')
+            (root / 'docs/PROJECT.md').write_text('# Example\n\n| D-1 | Keep Python |\n\n<One sentence: who gets what.> `<code>`\n')
             result = run('check')
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('duplicate decision', result.stdout)
             self.assertIn('broken link', result.stdout)
+            self.assertIn('template placeholder <One sentence: who gets what.> left in', result.stdout)
+            self.assertNotIn('<code>', result.stdout)
 
     def test_legacy_v2_completion_stays_historical(self):
         repo = Repo(self, [{'id': 'ok', 'argv': OK}])
