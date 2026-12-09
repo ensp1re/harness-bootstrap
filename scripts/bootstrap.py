@@ -266,7 +266,7 @@ def install(root, dry_run, claude):
     base = remote_head.split('/', 1)[1] if '/' in remote_head else (run(root, 'git', 'branch', '--show-current') or 'main')
     config = {'schemaVersion': 2, 'checks': [
               {'id': 'docs', 'argv': ['python3', 'scripts/check-docs.py'], 'required': True, 'precommit': True}],
-              'review': {'paths': []}, 'taskLines': 400,
+              'review': {'paths': []},
               'delivery': {'mode': 'pr', 'base': base, 'merge': 'squash', 'checksWaitSeconds': 90,
                            'autoMerge': False, 'autoPublish': False}}
     if (root / 'docs/config.json').exists():

@@ -30,7 +30,6 @@ Read this when choosing checks, rerunning bootstrap, migrating a 1.x project, or
 ```
 
 - `python3 scripts/harness.py check` runs required checks locally and in CI; `check ID` runs selected checks without editing task state. No required checks is an error for `check`. `check --since REF` is for pull requests: it skips the required checks whose `paths` match no file changed since REF, and runs all of them when REF cannot be read. Keep one full `check` on every push to the base branch.
-- `"taskLines": 400` (optional, top level): `verify` says so when a task changed more lines than that, and suggests a split. It refuses nothing.
 - The installed docs check fails a Markdown file over 40,000 bytes and says to move one area into its own file.
 - Prefer `cwd` plus `pnpm run e2e` over filters or optional or recursive commands. `validate` reports an invalid registry.
 - `argv` runs without a shell. Use `["sh", "-c", "..."]` only for pipes or `&&`.
