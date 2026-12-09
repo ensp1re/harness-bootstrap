@@ -83,21 +83,6 @@ def changed_since(root, base):
     return sorted({name for name in (tracked + untracked).split('\0') if name and not bookkeeping(name)})
 
 
-def changed_lines(root, base):
-    """Lines added or removed since commit `base`, untracked text files included; None without git or a base."""
-    stat = git(root, 'diff', '--numstat', '--no-renames', '--relative', '-z', base) if base else None
-    if stat is None:
-        return None
-    rows = [line.split('\t') for line in stat.split('\0')]
-    total = sum(int(row[0]) + int(row[1]) for row in rows if len(row) == 3 and row[0].isdigit() and not bookkeeping(row[2]))
-    for name in (git(root, 'ls-files', '--others', '--exclude-standard', '-z') or '').split('\0'):
-        try:
-            total += 0 if not name or bookkeeping(name) else len((root / name).read_text(encoding='utf-8').splitlines())
-        except (OSError, UnicodeDecodeError):
-            pass
-    return total
-
-
 def added_lines(root, base='HEAD'):
     """(path, line number, text) for lines added since commit `base`, untracked files included; None without git."""
     if git(root, 'rev-parse', '--is-inside-work-tree') is None:
@@ -380,9 +365,6 @@ def validate_config(root, config):
     review = config.get('review', {})
     if not isinstance(review, dict) or not is_globs(review.get('paths', [])):
         raise Refused(f'{CONFIG}: review.paths must be a list of file globs', 2)
-    limit = config.get('taskLines', 1)
-    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
-        raise Refused(f'{CONFIG}: taskLines must be a positive whole number', 2)
     wait = settings.get('checksWaitSeconds', 90)
     if isinstance(wait, bool) or not isinstance(wait, (int, float)) or not math.isfinite(wait) or wait < 0:
         raise Refused(f'{CONFIG}: checksWaitSeconds must be non-negative and finite', 2)
@@ -1567,10 +1549,6 @@ def cmd_verify(root, args):
         print('  ' + check_line(result))
     if skipped:
         print('  not run, no changed file matches their paths: ' + ', '.join(skipped))
-    size, limit = changed_lines(root, task.get('baseCommit')), state.config.get('taskLines')
-    if limit and size and size > limit:
-        print(f'  this task changed {size} lines, over the taskLines limit of {limit}: '
-              'if it holds independent behaviors, split them into their own tasks')
     if changed:
         print('verification rejected: inputs changed during checks: ' + ', '.join(changed[:5]))
     for result in [result for result in results if result['outcome'] != 'passed'][:2]:

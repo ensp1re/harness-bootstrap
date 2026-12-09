@@ -458,13 +458,10 @@ class RunnerTest(unittest.TestCase):
         self.assertIn('proof must name an executed passing check', out)
         self.assertEqual(repo.run('verify', 'F002', '--proof', '1=unit: test_half_cent_rounds_up')[0], 0)
 
-    def test_check_since_skips_checks_whose_paths_did_not_change_and_verify_flags_a_large_task(self):
+    def test_check_since_skips_checks_whose_paths_did_not_change(self):
         count = [PY, '-c', "open('docs/runs/count.txt', 'a').write('x')"]
         repo = Repo(self, [{'id': 'unit', 'argv': count, 'required': True, 'paths': ['src/*']},
                            {'id': 'docs', 'argv': OK, 'required': True}])
-        config = json.loads((repo.root / 'docs/config.json').read_text())
-        config['taskLines'] = 5
-        repo.write('docs/config.json', config)
         repo.write('README.md', 'one\n')
         repo.commit('docs only')
         code, out = repo.run('check', '--since', 'HEAD~1')
@@ -473,12 +470,6 @@ class RunnerTest(unittest.TestCase):
         self.assertFalse((repo.root / 'docs/runs/count.txt').exists())
         self.assertEqual(repo.run('check', '--since', 'no-such-ref')[0], 0)
         self.assertTrue((repo.root / 'docs/runs/count.txt').exists(), 'an unknown ref runs every required check')
-        repo.run('add', 'A big change')
-        repo.run('start', 'F001')
-        repo.write('src/big.py', 'line\n' * 12)
-        code, out = repo.run('verify', 'F001')
-        self.assertEqual(code, 0, out)
-        self.assertIn('this task changed 12 lines, over the taskLines limit of 5', out)
 
     def test_show_finds_referenced_rows_in_any_doc_and_wrapup_leaves_no_shared_state(self):
         repo = Repo(self, [{'id': 'ok', 'argv': OK, 'required': True}])
