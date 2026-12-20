@@ -124,10 +124,60 @@ class DocsCheck(unittest.TestCase):
         check = [PY, str(repo.root / 'scripts/check-docs.py')]
         import subprocess
         self.assertEqual(subprocess.run(check, capture_output=True).returncode, 0)
-        repo.write('docs/PROJECT.md', '# Project\n' + '| R-1 | a long row |\n' * 4000)
+        repo.write('docs/PROJECT.md', '# Project\n' + '- **INV-1**: rule text\n' * 400)
         result = subprocess.run(check, capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('move one area into its own file', result.stdout)
+        self.assertIn('prune prose', result.stdout)
+
+    def test_docs_check_catches_long_lines_total_bloat_stale_rows_and_dead_paths(self):
+        import subprocess
+        repo = Repo(self, [])
+        bootstrap('install', repo.root)
+        check = [PY, str(repo.root / 'scripts/check-docs.py')]
+        repo.write('src/live.py', 'x = 1\n')
+        repo.write('docs/PROJECT.md', (
+            '# App\n\n'
+            '## Invariants\n\n'
+            '- **INV-1**: Uses `src/live.py`, reads `src/.env.local`, serves `application/pdf`, supports `light/dark`, route `/v1/users`.\n'
+            '- **EXT-1**: Limit documented at [spec](https://example.com/' + 'a' * 260 + ') (checked 2026-12-20).\n\n'
+            '## Open questions\n\n'
+            '- **Q-1**: Billing currency not yet answered; default USD.\n'
+        ))
+        clean = subprocess.run(check, capture_output=True, text=True)
+        self.assertEqual(clean.returncode, 0, clean.stdout)
+
+        # Long non-URL line, dead repo path, closed question, settled assumption, and leftover change slot fail.
+        repo.write('docs/PROJECT.md', (
+            '# App\n\n'
+            '## Invariants\n\n'
+            '- **INV-1**: ' + ('verbose text ' * 25) + '\n'
+            '- **INV-2**: Calls `src/deleted.py`.\n\n'
+            '## Open questions\n\n'
+            '- **Q-1**: Answered 2026-12-20: use EUR.\n\n'
+            '## Assumptions\n\n'
+            '| A-1 | API stays up | fails | check | agent | passed 2026-12-20 |\n'
+        ))
+        repo.write('docs/changes/billing.md', '# Billing\n\n<Leftover slot>\n')
+        bad = subprocess.run(check, capture_output=True, text=True)
+        self.assertNotEqual(bad.returncode, 0)
+        for expected in ('over 240', 'dead repo path `src/deleted.py`', 'closed question left in Open questions',
+                         'settled assumption left in Assumptions', 'template placeholder <Leftover slot>'):
+            self.assertIn(expected, bad.stdout)
+
+        # Splitting into multiple files still fails the total docs/ byte cap unless overridden in docs/config.json.
+        (repo.root / 'docs/changes/billing.md').unlink()
+        repo.write('docs/PROJECT.md', '# App\n')
+        chunk = '# Area\n' + ('short rule line here\n' * 190)  # ~4 KB, under per-file cap
+        for index in range(9):
+            repo.write(f'docs/area_{index}.md', chunk)
+        bloated = subprocess.run(check, capture_output=True, text=True)
+        self.assertNotEqual(bloated.returncode, 0)
+        self.assertIn('bytes across Markdown files, over 32000', bloated.stdout)
+        config = json.loads((repo.root / 'docs/config.json').read_text())
+        config['docs'] = {'totalMaxBytes': 60000}
+        repo.write('docs/config.json', config)
+        allowed = subprocess.run(check, capture_output=True, text=True)
+        self.assertEqual(allowed.returncode, 0, allowed.stdout)
 
 
 class DeliveryAudit(unittest.TestCase):

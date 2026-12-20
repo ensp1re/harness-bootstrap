@@ -513,17 +513,33 @@ class RunnerTest(unittest.TestCase):
 
     def test_show_prints_referenced_project_rows_and_status_states_approval(self):
         repo = Repo(self, [{'id': 'ok', 'argv': OK, 'required': True}])
-        repo.write('docs/PROJECT.md', '| ID | Requirement |\n|---|---|\n| R-1 | When a total has half a cent, it rounds up. |\n'
-                                      '| R-12 | Another row. |\n')
-        repo.run('add', 'Round totals', '--ref', 'R-1')
+        repo.write('docs/PROJECT.md', (
+            '| ID | Requirement |\n|---|---|\n| R-1 | When a total has half a cent, it rounds up. |\n'
+            '| R-12 | Another row. |\n\n'
+            '- **INV-1**: Amounts are integer cents, never float.\n'
+            '- **INV-12**: Another invariant.\n'
+            '- **Q-1**: Default currency?\n'
+        ))
+        repo.write('docs/changes/billing.md', '# Billing\n\nTemporary spec.\n')
+        repo.commit('docs')
+        repo.run('add', 'Round totals', '--ref', 'R-1', '--ref', 'INV-1', '--ref', 'Q-1')
         out = repo.run('show', 'F001')[1]
         self.assertIn('When a total has half a cent, it rounds up.', out)
+        self.assertIn('Amounts are integer cents, never float.', out)
         self.assertNotIn('Another row', out)
+        self.assertNotIn('Another invariant', out)
         self.assertIn('ask before commit and push', repo.run('status')[1])
         config = json.loads((repo.root / 'docs/config.json').read_text())
         config['delivery']['autoPublish'] = True
         repo.write('docs/config.json', config)
         self.assertIn('commit and push need no approval', repo.run('status')[1])
+        repo.commit('config')
+        self.assertEqual(repo.run('start', 'F001')[0], 0)
+        self.assertEqual(repo.run('verify', 'F001')[0], 0)
+        code, done_out = repo.run('done', 'F001')
+        self.assertEqual(code, 0, done_out)
+        self.assertIn('delete them from docs/PROJECT.md', done_out)
+        self.assertIn('finished change spec(s) in docs/changes/: billing.md', repo.run('status')[1])
 
 
 FAKE_GH = r'''#!/usr/bin/env python3

@@ -22,7 +22,7 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
-SKILL_VERSION = '2.3.2'
+SKILL_VERSION = '2.4.0'
 SKILL = Path(__file__).resolve().parents[1]
 START, END = '<!-- harness:start', '<!-- harness:end -->'
 IGNORE_LINES = ('docs/runs/', 'docs/.harness.lock')
@@ -180,6 +180,11 @@ def inspect(root):
         print('doc .cursor/rules/: present')
     if (root / 'docs').is_dir():
         print('docs/: ' + ', '.join(sorted(path.name for path in (root / 'docs').iterdir())[:25]))
+        doc_mds = [path for path in (root / 'docs').rglob('*.md') if 'runs' not in path.relative_to(root).parts]
+        doc_bytes = sum(path.stat().st_size for path in doc_mds if path.is_file())
+        if doc_bytes > 32_000:
+            print(f'docs bloat: {len(doc_mds)} markdown files, {doc_bytes // 1024} KB '
+                  '(over 32 KB budget; run doc gardening)')
     test_names = frozenset(('test', 'tests', '__tests__', 'spec', 'e2e'))
     tests = sorted({parent for name in names if '/' in name
                     for parent in (name.rsplit('/', 1)[0],)

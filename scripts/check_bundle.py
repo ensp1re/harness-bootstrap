@@ -9,7 +9,7 @@ from pathlib import Path
 root = Path(__file__).resolve().parents[1]
 errors = []
 REQUIRED = ('SKILL.md', 'assets/harness.py', 'assets/agents-block.md', 'assets/templates/PROJECT.md.tmpl',
-            'assets/templates/RESEARCH.md.tmpl', 'references/discovery.md', 'references/harness.md',
+            'assets/templates/CHANGE.md.tmpl', 'references/discovery.md', 'references/harness.md',
             'scripts/bootstrap.py', 'tests/test_harness.py', 'tests/test_audit.py', 'assets/check_docs.py', 'assets/templates/AGENTS.md.tmpl')
 
 for name in REQUIRED:

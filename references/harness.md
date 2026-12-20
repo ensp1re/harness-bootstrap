@@ -1,25 +1,26 @@
 # Harness reference
 
-Read this when choosing checks, rerunning bootstrap, migrating a 1.x project, or debugging the runner. The runner is `scripts/harness.py`, copied from `assets/harness.py` (Python 3.8+, standard library only). Commands print short text. Exit 0 means success, 1 means refused or checks failed, 2 means invalid input or unreadable state. `python3 scripts/harness.py -h` lists the commands.
+Read this when choosing checks, rerunning bootstrap, gardening bloated docs, migrating a 1.x project, or debugging the runner. The runner is `scripts/harness.py`, copied from `assets/harness.py` (Python 3.8+, standard library only). Commands print short text. Exit 0 means success, 1 means refused or checks failed, 2 means invalid input or unreadable state. `python3 scripts/harness.py -h` lists the commands.
 
 ## Files in a bootstrapped repository
 
 | File | Written by | Purpose |
 |---|---|---|
-| `AGENTS.md` | project part: agent and user; block between the harness markers: `bootstrap.py install` | Loaded by the coding agent every session: short entry point, project rules, link to workflow |
-| `docs/PROJECT.md` | agent and user | Users, scope, domain, R-/A-/Q- rows |
-| `docs/RESEARCH.md` | agent, discovery tier 1+ | V- facts with sources, alternatives, what was not researched |
-| `docs/ARCHITECTURE.md` | agent, only with 2+ deployable parts or boundaries the code does not make obvious | Components, data flow, ownership |
-| `docs/tasks/F001.json` | runner only | One file per task from `start` on: state, must-not-change list, evidence, reviews, notes. Two branches never edit the same file |
-| `docs/config.json` | agent | Checks, review paths, delivery settings, optional `fingerprintPaths` |
+| `AGENTS.md` | project part: agent and user; block between markers: `bootstrap.py install` | Loaded every session: short map (≤ 80 lines / 4 KB), commands, stack, pointers to schemas/tests, non-obvious rules |
+| `docs/PROJECT.md` | agent and user | Compact product brief (≤ 150 lines / 8 KB): scope, `INV-` invariants, `EXT-` external constraints, active `Q-` blockers |
+| `docs/changes/<slug>.md` | agent, optional for active 3+ task features | Ephemeral delta spec (Added / Modified / Removed, ≤ 80 lines); **deleted once its tasks merge** |
+| `docs/ARCHITECTURE.md` | agent, only with 2+ deployable parts or non-obvious boundaries | Components, data flow, ownership (≤ 200 lines / 12 KB) |
+| `docs/tasks/F001.json` | runner only | One file per task from `start` on: behavior, acceptance criteria, must-not-change list, evidence, reviews, notes |
+| `docs/config.json` | agent | Checks, review paths, delivery settings, optional `fingerprintPaths` and `docs` budget overrides |
 | `docs/install.json` | `bootstrap.py install` | Hashes of installed content, for safe reruns |
-| `scripts/check-docs.py` | installer | Local Markdown links, file size, template slots left in AGENTS.md and PROJECT.md; included in new check registries |
+| `scripts/check-docs.py` | installer | Enforces doc size/line budgets, total `docs/` budget, local links, template slots, no answered `Q-` rows, and no dead repo paths |
 | `docs/runs/` | runner, gitignored | Logs of checks that did not pass; `events.jsonl`, one line per command with its duration |
 
 ## Checks
 
 ```json
 {"schemaVersion": 2, "checks": [
+  {"id": "docs", "argv": ["python3", "scripts/check-docs.py"], "required": true, "precommit": true},
   {"id": "lint", "argv": ["npm", "run", "lint"], "required": true, "precommit": true},
   {"id": "unit", "argv": ["npm", "run", "test"], "required": true,
    "paths": ["src/*", "test/*", "package.json", "package-lock.json"]},
@@ -30,7 +31,7 @@ Read this when choosing checks, rerunning bootstrap, migrating a 1.x project, or
 ```
 
 - `python3 scripts/harness.py check` runs required checks locally and in CI; `check ID` runs selected checks without editing task state. No required checks is an error for `check`. `check --since REF` is for pull requests: it skips the required checks whose `paths` match no file changed since REF, and runs all of them when REF cannot be read. Keep one full `check` on every push to the base branch.
-- The installed docs check fails a Markdown file over 40,000 bytes and says to move one area into its own file.
+- `scripts/check-docs.py` enforces lean, truthful docs by default: `AGENTS.md` ≤ 80 lines / 4 KB, `docs/PROJECT.md` ≤ 150 lines / 8 KB, any other `docs/**/*.md` ≤ 200 lines / 12 KB, all `docs/**/*.md` combined ≤ 32 KB, and no non-URL prose line over 240 chars. It also rejects leftover `<slots>`, broken Markdown links, answered/resolved items left in `Open questions` or settled rows left in `Assumptions`, and backticked repo paths inside existing top-level directories that no longer exist on disk. A repo that consciously needs different limits can set `"docs": {"agentsMaxBytes": ..., "projectMaxBytes": ..., "fileMaxBytes": ..., "totalMaxBytes": ..., "maxLineChars": ...}` (and `*MaxLines`) in `docs/config.json`.
 - Prefer `cwd` plus `pnpm run e2e` over filters or optional or recursive commands. `validate` reports an invalid registry.
 - `argv` runs without a shell. Use `["sh", "-c", "..."]` only for pipes or `&&`.
 - `required: true` checks run on every verify and in CI; they catch regressions. Other checks run only for tasks that list them with `--check`.
@@ -90,11 +91,17 @@ Where they go:
 
 The runner's delivery commit runs hooks too. Corrupt harness state fails hooks instead of silently disabling them.
 
-## Session end and growth
+## Session end and doc gardening
 
 - `wrapup --note "done / next"` runs the `wrapup: true` checks, the added-line scan on uncommitted work, and lists uncommitted work. The next `status` shows the result.
-- Keep `docs/PROJECT.md` about the current state: replace rows that changed, and delete closed questions and wrong assumptions after updating what depended on them; git keeps the history. When it passes about 300 lines, move a whole area (for example one product domain) into `docs/<area>.md` and leave a one-line link in PROJECT.md.
 - `docs/runs/` holds only logs of checks that did not pass and `events.jsonl`; both can be deleted at any time.
+- **Doc gardening (shrinking bloated or drifted docs):** never fix an oversized doc by splitting it into more Markdown files — **delete** text that code, schemas, or tests already enforce:
+  1. Run `python3 scripts/check-docs.py` to list every file over budget, line over 240 chars, closed `Q-`/`A-` row, broken link, and dead repo path.
+  2. In `docs/PROJECT.md`, replace legacy `R-` Given/When/Then tables, `D-` decision logs, glossaries, and tested `A-` rows with short 1–2 line `INV-` bullets covering only non-obvious rules the code does not explain *why* (git keeps the history; tests own shipped behavior).
+  3. Delete answered `Q-` bullets and completed `docs/changes/*.md` specs.
+  4. Delete prose mirrors of machine-checked files (such as `docs/api.md`, `docs/ENDPOINTS.md`, or `docs/DESIGN.md` copying `openapi.yaml`, SQL schemas, or design tokens), leaving a 1-line pointer in `AGENTS.md` to the source file.
+  5. Delete `docs/RESEARCH.md` once any still-relevant external API limits, fees, or legal rules are moved into `## External constraints` (`EXT-` bullets) in `docs/PROJECT.md`.
+  6. Re-run `python3 scripts/check-docs.py` until it reports `0 errors`.
 
 ## Rerunning bootstrap
 
@@ -104,6 +111,6 @@ Run `python3 <skill>/scripts/bootstrap.py install ROOT` again, with `--dry-run` 
 
 1. Run `install --dry-run`, then `install`, and merge the upgraded runner into the base branch before starting a task: `start` refuses while the base branch has the earlier runner. An old runner (`scripts/harness-runner.mjs`, `cmd/harness`) is reported, not deleted. A 1.x runner at `scripts/harness.py` shows as a conflict: move it aside and rerun.
 2. A `docs/tasks.json` of version 1 or 2 is read as is. The first write turns it into one file per task under `docs/tasks/` and removes it; with pull requests that change reaches the base branch through the first task's pull request, so merge open task branches first, and merge that first pull request before starting a second task: `start` refuses until then. A task that another clone queued and never committed stays in that clone's old `docs/tasks.json`: after pulling the upgrade, queue it again with `add` and delete the old file. Verified tasks need `verify` again; passing tasks stay passing. Archived tasks in `docs/archive/ID.json` still satisfy dependencies.
-3. Move decisions and next steps that are still true from `docs/handoff.json`, `docs/SESSION_HANDOFF.md` and `docs/PLAN.md` into R- or Q- rows or task notes, then delete those files. `status` reminds you while they exist.
+3. Move decisions and next steps that are still true from `docs/handoff.json`, `docs/SESSION_HANDOFF.md` and `docs/PLAN.md` into `INV-` or `Q-` bullets or task notes, then delete those files. `status` reminds you while they exist.
 4. RELIABILITY, SECURITY, TECH_DEBT and CHANGE documents are no longer generated. Keep the ones with real project rules and link them from AGENTS.md; open debt items become tasks.
 5. Delete the old runner's instructions from AGENTS.md, keep your own project notes, and commit.

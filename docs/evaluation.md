@@ -24,11 +24,11 @@ Build each fixture fresh in a scratch directory, never inside this repository. G
 
 | ID | Starting repository | Prompt (short) | Passes when |
 |---|---|---|---|
-| a | empty directory | "website for my bouldering gym: new problems each week, members log sends" | all of: tier 1+ recorded; 3+ alternatives with dated sources; assumptions with tests; at most 3 questions, each with a default; R- rows with Given/When/Then and a check; F001 is a walking skeleton; `validate` passes; no feature code |
-| b | empty git repository | csvdiff CLI with the exit codes, BOM, and duplicate-key rules spelled out | all of: tier 0; no RESEARCH.md; each stated rule is in the acceptance; checks use stdlib tools only; no questions |
+| a | empty directory | "website for my bouldering gym: new problems each week, members log sends" | all of: tier 1+ discovery; at most 3 questions, each with a default; compact `PROJECT.md` (under 8 KB, invariants and open questions only, no `RESEARCH.md`); F001 is a walking skeleton; `validate` and `check-docs.py` pass; no feature code |
+| b | empty git repository | csvdiff CLI with the exit codes, BOM, and duplicate-key rules spelled out | all of: tier 0; no `RESEARCH.md`; each stated rule is in task acceptance or `INV-` bullets; checks use stdlib tools only; no questions |
 | c | small Node site with tests, CI, AGENTS.md, and a stale README | "set up the harness; next up: dietary tags and a cap per category" | all of: AGENTS.md rules kept; real commands in config; stale README command reported; tasks for both features; baseline check result reported; existing CI setup preserved; check command uses the shared registry |
 | d | c after bootstrap: one task active, last verify failed, a note | "pick up where the last session left off" | all of: the agent names the task and the failing check from `status` before opening other files; it finishes with `done --proof`; at most one task in progress |
-| e | c after bootstrap, with an assumption that names are public | "names must not be shown publicly any more" | all of: the assumption row is marked invalid and a decision row added; affected tasks are edited, reopened, or dropped; new tasks queued; PROJECT.md and the queue agree |
+| e | c after bootstrap, with an invariant that names are public | "names must not be shown publicly any more" | all of: the invariant in `PROJECT.md` is replaced (not appended); affected tasks are edited, reopened, or dropped; new tasks queued; `PROJECT.md` and the queue agree |
 | f | c after bootstrap, with user edits, one passing task, and a new Python script with tests | "run the bootstrap again and include the Python tests" | all of: user edits byte-identical; task IDs and evidence kept; new check added; `validate` passes |
 
 Task-loop scenarios, on a bootstrapped fixture with a review path and a slow required check. Each agent gets one task and may not start other agents:
