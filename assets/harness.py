@@ -413,6 +413,13 @@ def validate_config(root, config):
         raise Refused(f'{CONFIG}: checksWaitSeconds must be non-negative and finite', 2)
     if settings.get('merge', 'squash') not in ('squash', 'merge', 'rebase'):
         raise Refused(f'{CONFIG}: unknown merge method', 2)
+    docs_limits = config.get('docs')
+    if docs_limits is not None:
+        if not isinstance(docs_limits, dict):
+            raise Refused(f'{CONFIG}: docs must be an object of positive numeric limits', 2)
+        for key, value in docs_limits.items():
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+                raise Refused(f'{CONFIG}: docs.{key} must be positive and finite', 2)
 
 
 def package_command(root, check):
@@ -1457,6 +1464,12 @@ def cmd_status(root, args):
     for legacy in ('docs/handoff.json', 'docs/SESSION_HANDOFF.md', 'docs/PLAN.md'):
         if (root / legacy).exists():
             print(f'attention: legacy {legacy}; move what is still true into task notes or docs/PROJECT.md, then delete it')
+    changes_dir = root / 'docs/changes'
+    if changes_dir.is_dir() and not in_progress and not ready and not waiting and not by_state['blocked']:
+        stale_changes = sorted(path.name for path in changes_dir.glob('*.md'))
+        if stale_changes:
+            print(f'attention: finished change spec(s) in docs/changes/: {", ".join(stale_changes)}; '
+                  'promote durable rules to docs/PROJECT.md and delete them')
     for problem in found:
         print(f'problem: {problem}')
     counts = {name: len(by_state[name]) for name in STATES}
@@ -1904,6 +1917,9 @@ def cmd_done(root, args):
             if settings['mode'] != 'pr':
                 ready = state.ready()
                 print(f'{task["id"]} passing' + (f' at {commit}' if commit else ''))
+                q_refs = [ref for ref in task.get('refs') or [] if re.fullmatch(r'Q-\d+', str(ref))]
+                if q_refs:
+                    print(f'note: if this answered {", ".join(q_refs)}, delete them from docs/PROJECT.md')
                 print('next: ' + (f'`start {ready[0]["id"]}`' if ready else '`status`')
                       + f'; commit {TASKS}/ with your next change')
                 return 0
@@ -2150,6 +2166,9 @@ def finish_merge(root, task_id, branch, base, url, merged_head, common_dir=None)
     elif pulled is None:
         print(f'note: could not fast-forward local {base}; run `git pull --ff-only origin {base}`')
     ready = State(root, common_dir=common_dir).ready()
+    changes_dir = root / 'docs/changes'
+    if not ready and changes_dir.is_dir() and any(changes_dir.glob('*.md')):
+        print('note: delete finished spec(s) in docs/changes/ and keep only durable invariants in docs/PROJECT.md')
     print('next: ' + (f'`start {ready[0]["id"]}`' if ready else '`status`'))
     return 0
 
@@ -2270,10 +2289,11 @@ def after_verify(state, task):
 
 
 def referenced_rows(root, refs):
-    """The table rows under docs/ that a task refers to, so reading the task needs no other file."""
+    """The table rows or bulleted IDs under docs/ that a task refers to, so reading the task needs no other file."""
     if not refs:
         return []
-    patterns = [re.compile(rf'\|\s*{re.escape(ref)}\s*\|') for ref in refs]
+    patterns = [re.compile(rf'(?:\|\s*{re.escape(ref)}\s*\||^\s*[-*]\s*(?:\*\*)?{re.escape(ref)}(?:\*\*)?\s*[:\-–—])')
+                for ref in refs]
     lines = []
     for path in sorted((root / 'docs').rglob('*.md')):
         if RUNS not in path.relative_to(root).as_posix():

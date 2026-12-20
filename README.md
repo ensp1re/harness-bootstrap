@@ -19,9 +19,9 @@ I want to build a website where neighbours can lend each other tools. Set it up 
 ## What happens
 
 1. **Inspect.** `scripts/bootstrap.py inspect` lists the stack, commands, CI, instruction files, and any existing harness.
-2. **Discover.** Research depth follows uncertainty and stakes: tiers 0–3, each with a search budget and stop rules. The agent asks at most 3 questions, each with a default.
-3. **Define.** The agent writes `docs/PROJECT.md`: users and their jobs, scope, domain terms, and ID'd rows for requirements (Given/When/Then acceptance and a check), assumptions, and open questions. There is no decision log: the stack goes in AGENTS.md, and the reason for each change in its commit message. When research ran, `docs/RESEARCH.md` holds cited, dated facts.
-4. **Plan.** 3–8 small tasks, starting with a walking skeleton that makes every check type pass once.
+2. **Discover.** Focused research depth follows uncertainty and stakes: tiers 0–3, each with a tight search budget and stop rules. The agent asks at most 3 questions, each with a default.
+3. **Define.** The agent writes a compact `docs/PROJECT.md` (≤ 150 lines / 8 KB): product brief, scope, short `INV-` invariants, hard `EXT-` external constraints with dated sources, and only unresolved `Q-` blockers. Code, schemas, and tests own shipped behavior — no permanent `R-` requirement essays, decision logs, or `RESEARCH.md` dumps. Large multi-task features may use an ephemeral `docs/changes/<slug>.md` delta spec that is deleted once its tasks merge.
+4. **Plan.** 3–8 small tasks, starting with a walking skeleton that makes every check type pass once. Acceptance criteria live in each task (`docs/tasks/`), then graduate into automated tests.
 5. **Install.** `scripts/bootstrap.py install` copies the runner to `scripts/harness.py`, adds the harness block to `AGENTS.md`, and creates `docs/config.json`. Each task becomes its own file under `docs/tasks/`. Reruns never overwrite edited content.
 6. **Deliver and initialize.** A new project gets a private GitHub repository and one direct push of the harness commit. The walking skeleton (F001) then goes through the task loop and a pull request, like every later task.
 7. **Report.** Findings, defaults in use, checks and their baseline, the wrapup result, and the next task.
