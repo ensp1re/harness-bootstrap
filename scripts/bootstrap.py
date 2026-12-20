@@ -9,6 +9,7 @@ of what it wrote in docs/install.json, so a rerun updates only content nobody ch
 everything else instead of overwriting it.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -94,31 +95,41 @@ def read_install(root):
     return data
 
 
+def _probe_tool(root, tool, flag):
+    version = re.search(r'\d+(?:\.\d+)+', run(root, tool, flag) or '')
+    return tool + (f' {version.group(0)}' if version else '')
+
+
+def _probe_gh_auth(root):
+    # --active: a broken inactive account makes plain `gh auth status` fail; older gh has no --active
+    return run(root, 'gh', 'auth', 'status', '--active') is not None or run(root, 'gh', 'auth', 'status') is not None
+
+
 def inspect(root):
     print(f'root: {root}')
-    if run(root, 'git', 'rev-parse', '--is-inside-work-tree') is None:
-        print('git: not a repository')
-    else:
-        remotes = sorted({re.sub(r'^.*?(?:@|://)([^/:]+).*$', r'\1', line.split()[1])
-                          for line in (run(root, 'git', 'remote', '-v') or '').splitlines() if len(line.split()) > 1})
-        dirty = len((run(root, 'git', 'status', '--porcelain') or '').splitlines())
-        print(f'git: branch {run(root, "git", "branch", "--show-current") or "?"}, '
-              f'{run(root, "git", "rev-list", "--count", "HEAD") or 0} commits, {dirty} uncommitted paths, '
-              f'remotes: {", ".join(remotes) or "none"}')
-    if shutil.which('gh'):
-        # --active: a broken inactive account makes plain `gh auth status` fail; older gh has no --active
-        logged_in = run(root, 'gh', 'auth', 'status', '--active') is not None or run(root, 'gh', 'auth', 'status') is not None
-        print('github cli: ' + ('logged in' if logged_in else 'not logged in; pull-request delivery needs `gh auth login`'))
-    else:
-        print('github cli: not installed; pull-request delivery needs it')
-    tools = []
-    for tool, flag in TOOLS:
-        if shutil.which(tool):
-            version = re.search(r'\d+(?:\.\d+)+', run(root, tool, flag) or '')
-            tools.append(tool + (f' {version.group(0)}' if version else ''))
-    print('tools: ' + (', '.join(tools) or 'none found'))
+    present = [(tool, flag) for tool, flag in TOOLS if shutil.which(tool)]
+    has_gh = bool(shutil.which('gh'))
+    with ThreadPoolExecutor(max_workers=min(8, max(1, len(present) + int(has_gh)))) as pool:
+        tool_futures = [pool.submit(_probe_tool, root, tool, flag) for tool, flag in present]
+        gh_future = pool.submit(_probe_gh_auth, root) if has_gh else None
+        is_git = run(root, 'git', 'rev-parse', '--is-inside-work-tree') is not None
+        if not is_git:
+            print('git: not a repository')
+        else:
+            remotes = sorted({re.sub(r'^.*?(?:@|://)([^/:]+).*$', r'\1', line.split()[1])
+                              for line in (run(root, 'git', 'remote', '-v') or '').splitlines() if len(line.split()) > 1})
+            dirty = len((run(root, 'git', 'status', '--porcelain') or '').splitlines())
+            print(f'git: branch {run(root, "git", "branch", "--show-current") or "?"}, '
+                  f'{run(root, "git", "rev-list", "--count", "HEAD") or 0} commits, {dirty} uncommitted paths, '
+                  f'remotes: {", ".join(remotes) or "none"}')
+        if has_gh:
+            print('github cli: ' + ('logged in' if gh_future.result() else 'not logged in; pull-request delivery needs `gh auth login`'))
+        else:
+            print('github cli: not installed; pull-request delivery needs it')
+        tools = [future.result() for future in tool_futures]
+        print('tools: ' + (', '.join(tools) or 'none found'))
 
-    names = (run(root, 'git', 'ls-files') or '').splitlines() or [path.as_posix() for path in walk(root)]
+    names = ((run(root, 'git', 'ls-files') or '').splitlines() if is_git else []) or [path.as_posix() for path in walk(root)]
     kinds = Counter(Path(name).suffix or Path(name).name for name in names)
     print(f'files: {len(names)}; ' + ', '.join(f'{kind} {count}' for kind, count in kinds.most_common(8)))
 
@@ -169,8 +180,10 @@ def inspect(root):
         print('doc .cursor/rules/: present')
     if (root / 'docs').is_dir():
         print('docs/: ' + ', '.join(sorted(path.name for path in (root / 'docs').iterdir())[:25]))
-    tests = sorted({path.parent.as_posix() for path in walk(root)
-                    if set(path.parent.parts) & {'test', 'tests', '__tests__', 'spec', 'e2e'}})
+    test_names = frozenset(('test', 'tests', '__tests__', 'spec', 'e2e'))
+    tests = sorted({parent for name in names if '/' in name
+                    for parent in (name.rsplit('/', 1)[0],)
+                    if test_names.intersection(parent.split('/'))})
     if tests:
         print('test folders: ' + ', '.join(tests[:10]))
 
@@ -224,15 +237,19 @@ def install(root, dry_run, claude):
     # Preflight every destination before any write; symlinks and unreadable user files are conflicts.
     destinations = ('scripts/harness.py', 'scripts/check-docs.py', 'AGENTS.md',
                     'docs/config.json', 'docs/install.json', '.gitignore', 'CLAUDE.md')
+    existing = {}
     for name in destinations:
         path = root / name
         if any(part.is_symlink() for part in (path, *path.parents) if part != root and root in part.parents):
             print(f'conflict: {name} is a symlink or has a symlink parent')
             return 1
-        if path.exists() and (not path.is_file() or text_or_none(path) is None):
-            print(f'conflict: {name} is not a readable UTF-8 file')
-            return 1
-    agents_text = text_or_none(root / 'AGENTS.md') or ''
+        if path.exists():
+            content = text_or_none(path) if path.is_file() else None
+            if content is None:
+                print(f'conflict: {name} is not a readable UTF-8 file')
+                return 1
+            existing[name] = content
+    agents_text = existing.get('AGENTS.md') or ''
     if (START in agents_text or END in agents_text) and (
             agents_text.count(START) != 1 or agents_text.count(END) != 1
             or agents_text.index(START) > agents_text.index(END)):
@@ -241,15 +258,15 @@ def install(root, dry_run, claude):
 
     runner_path = root / 'scripts/harness.py'
     runner = (SKILL / 'assets/harness.py').read_text(encoding='utf-8')
-    managed('scripts/harness.py', text_or_none(runner_path), runner, lambda: write_text(runner_path, runner))
+    managed('scripts/harness.py', existing.get('scripts/harness.py'), runner, lambda: write_text(runner_path, runner))
 
     docs_check_path = root / 'scripts/check-docs.py'
     docs_check = (SKILL / 'assets/check_docs.py').read_text(encoding='utf-8')
-    managed('scripts/check-docs.py', text_or_none(docs_check_path), docs_check,
+    managed('scripts/check-docs.py', existing.get('scripts/check-docs.py'), docs_check,
             lambda: write_text(docs_check_path, docs_check), respect_removal=True)
 
     agents_path = root / 'AGENTS.md'
-    agents = text_or_none(agents_path)
+    agents = existing.get('AGENTS.md')
     block = (SKILL / 'assets/agents-block.md').read_text(encoding='utf-8').strip()
     current = extract_block(agents)
 
@@ -269,7 +286,7 @@ def install(root, dry_run, claude):
               'review': {'paths': []},
               'delivery': {'mode': 'pr', 'base': base, 'merge': 'squash', 'checksWaitSeconds': 90,
                            'autoMerge': False, 'autoPublish': False}}
-    if (root / 'docs/config.json').exists():
+    if 'docs/config.json' in existing:
         report.append(('kept', 'docs/config.json'))
     else:
         report.append(('created', 'docs/config.json'))
@@ -277,13 +294,13 @@ def install(root, dry_run, claude):
             write_text(root / 'docs/config.json', json.dumps(config, indent=2) + '\n')
 
     ignore_path = root / '.gitignore'
-    ignore = text_or_none(ignore_path) or ''
+    ignore = existing.get('.gitignore') or ''
     missing = [line for line in IGNORE_LINES if line not in ignore.splitlines()]
     if missing:
         report.append(('updated' if ignore else 'created', '.gitignore: ' + ', '.join(missing)))
         if not dry_run:
             write_text(ignore_path, ignore + ('\n' if ignore and not ignore.endswith('\n') else '') + '\n'.join(missing) + '\n')
-    if claude and not (root / 'CLAUDE.md').exists():
+    if claude and 'CLAUDE.md' not in existing:
         report.append(('created', 'CLAUDE.md'))
         if not dry_run:
             write_text(root / 'CLAUDE.md', '@AGENTS.md\n')

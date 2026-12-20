@@ -8,6 +8,7 @@ Run it on the previous runner and on the changed one, and compare the numbers: n
 --flag-review marks the risky task with `--review`, for runners that have no review paths.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import shutil
 import subprocess
@@ -102,7 +103,11 @@ def main():
     parser.add_argument('--runner', type=Path, default=SKILL / 'assets/harness.py')
     parser.add_argument('--flag-review', action='store_true')
     args = parser.parse_args()
-    print(json.dumps({name: scenario(args.runner.resolve(), args.flag_review, **steps) for name, steps in SCENARIOS.items()}, indent=2))
+    runner = args.runner.resolve()
+    items = list(SCENARIOS.items())
+    with ThreadPoolExecutor(max_workers=len(items)) as pool:
+        results = list(pool.map(lambda item: scenario(runner, args.flag_review, **item[1]), items))
+    print(json.dumps({name: result for (name, _), result in zip(items, results)}, indent=2))
 
 
 if __name__ == '__main__':

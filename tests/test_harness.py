@@ -13,21 +13,21 @@ from pathlib import Path
 SKILL = Path(__file__).resolve().parents[1]
 RUNNER = SKILL / 'assets/harness.py'
 PY = sys.executable
-OK = [PY, '-c', 'pass']
+OK = [shutil.which('true')] if shutil.which('true') else [PY, '-c', 'pass']
 FEATURE = [PY, '-c', "import pathlib, sys; sys.exit(0 if pathlib.Path('feature.txt').exists() else 1)"]
 
 
 class Repo:
     """A disposable repository with the runner installed at scripts/harness.py."""
 
-    def __init__(self, test, checks, tasks=None, use_git=True):
+    def __init__(self, test, checks, tasks=None, use_git=True, delivery=None):
         directory = tempfile.TemporaryDirectory(prefix='harness-test-')
         test.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         self.env = dict(os.environ, npm_config_cache=str(self.root.parent / 'harness-npm-cache'))
         (self.root / 'scripts').mkdir()
         shutil.copy(RUNNER, self.root / 'scripts/harness.py')
-        self.write('docs/config.json', {'schemaVersion': 2, 'checks': checks, 'delivery': {'mode': 'local'}})
+        self.write('docs/config.json', {'schemaVersion': 2, 'checks': checks, 'delivery': delivery or {'mode': 'local'}})
         if tasks:  # the single queue file of earlier versions
             self.write('docs/tasks.json', tasks)
         self.write('.gitignore', 'docs/runs/\ndocs/.harness.lock\n')
@@ -161,7 +161,7 @@ class RunnerTest(unittest.TestCase):
         deadline = time.time() + 20
         while (repo.tasks()['F001'].get('evidence') or {}).get('status') != 'running':
             self.assertLess(time.time(), deadline)
-            time.sleep(0.1)
+            time.sleep(0.02)
         os.killpg(process.pid, signal.SIGKILL)
         process.wait()
         out = repo.run('status')[1]
@@ -179,7 +179,7 @@ class RunnerTest(unittest.TestCase):
 
     def test_missing_command_and_timeout_never_pass(self):
         repo = Repo(self, [{'id': 'missing', 'argv': ['no-such-command-for-harness-test']},
-                           {'id': 'slow', 'argv': [PY, '-c', 'import time; time.sleep(5)'], 'timeoutSeconds': 1}],
+                           {'id': 'slow', 'argv': [PY, '-c', 'import time; time.sleep(3)'], 'timeoutSeconds': 0.25}],
                     use_git=False)
         repo.run('add', 'x', '--accept', 'y', '--check', 'missing', '--check', 'slow')
         repo.run('start', 'F001')
@@ -501,7 +501,7 @@ class RunnerTest(unittest.TestCase):
         marker, deadline = repo.root / 'docs/runs/pid.txt', time.time() + 20
         while not (marker.exists() and marker.read_text()):
             self.assertLess(time.time(), deadline)
-            time.sleep(0.1)
+            time.sleep(0.02)
         check = int(marker.read_text())
         self.addCleanup(lambda: subprocess.run(['kill', '-9', str(check)], capture_output=True))
         process.terminate()
@@ -509,7 +509,7 @@ class RunnerTest(unittest.TestCase):
         deadline = time.time() + 5
         while subprocess.run(['kill', '-0', str(check)], capture_output=True).returncode == 0:
             self.assertLess(time.time(), deadline, 'the check outlived the harness')
-            time.sleep(0.1)
+            time.sleep(0.02)
 
     def test_show_prints_referenced_project_rows_and_status_states_approval(self):
         repo = Repo(self, [{'id': 'ok', 'argv': OK, 'required': True}])
@@ -540,9 +540,14 @@ def save():
         json.dump(state, handle)
 
 
+ORIGIN = os.environ.get('FAKE_GH_ORIGIN')
+
+
 def origin_git(*command):
-    origin = subprocess.run(['git', 'remote', 'get-url', 'origin'], capture_output=True, text=True).stdout.strip()
-    return subprocess.run(['git', '--git-dir', origin, *command], capture_output=True, text=True)
+    global ORIGIN
+    if not ORIGIN:
+        ORIGIN = subprocess.run(['git', 'remote', 'get-url', 'origin'], capture_output=True, text=True).stdout.strip()
+    return subprocess.run(['git', '--git-dir', ORIGIN, *command], capture_output=True, text=True)
 
 
 def find(key):
@@ -594,14 +599,9 @@ class RemoteRepo(Repo):
     """A Repo with a bare local `origin` and the fake GitHub CLI first on PATH."""
 
     def __init__(self, test, checks, empty_remote=False, delivery=None):
-        super().__init__(test, checks)
-        delivery = delivery or {'mode': 'pr', 'autoMerge': True}
+        delivery = dict(delivery) if delivery else {'mode': 'pr', 'autoMerge': True}
         delivery.setdefault('autoMerge', True)
-        if delivery:
-            config = json.loads((self.root / 'docs/config.json').read_text())
-            config['delivery'] = delivery
-            self.write('docs/config.json', config)
-            self.commit('delivery settings')
+        super().__init__(test, checks, delivery=delivery)
         directory = tempfile.TemporaryDirectory(prefix='harness-remote-')
         test.addCleanup(directory.cleanup)
         home = Path(directory.name)
@@ -615,6 +615,7 @@ class RemoteRepo(Repo):
         (tools / 'gh').write_text(FAKE_GH)
         (tools / 'gh').chmod(0o755)
         self.env = dict(os.environ, PATH=f'{tools}{os.pathsep}{os.environ["PATH"]}', FAKE_GH_STATE=str(home / 'gh.json'),
+                        FAKE_GH_ORIGIN=str(self.origin),
                         HARNESS_POLL_SECONDS='0.05', HARNESS_CHECKS_REGISTER_SECONDS='0',
                         GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@example.com',
                         GIT_COMMITTER_NAME='t', GIT_COMMITTER_EMAIL='t@example.com')

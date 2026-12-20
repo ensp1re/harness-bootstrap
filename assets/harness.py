@@ -16,8 +16,8 @@ import json
 import math
 import os
 import re
-import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -48,6 +48,12 @@ BROAD_EXCEPT = r'\bexcept(?:\s+(?:Exception|BaseException)(?:\s+as\s+\w+)?)?\s*:
 SWALLOWED = re.compile(BROAD_EXCEPT + r'\s*pass\b|\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}')
 NEW_TEST = re.compile(r'^\s*(?:async\s+)?def test\w*\(|^\s*(?:it|test)\(\s*[\'"`]|^\s*func Test\w*\(|#\[test\]|@Test\b')
 NOTES_DOC = re.compile(r'(?:^|[-_ .])(?:plans?|handoff|progress|summary|todo|notes|decisions?|adr|changes)(?:[-_ .]|$)', re.I)
+CONSOLE_LOG = re.compile(r'console\.log\(')
+DEBUG_STRICT = re.compile(r'\bdebugger\b|breakpoint\(\)|pdb\.set_trace\(')
+TEST_FILE = re.compile(r'\.(test|spec)\.[^.]+$')
+TEST_DIRS = frozenset(('scripts', 'tests', 'test', '__tests__', 'bin'))
+BROAD_EXCEPT_LINE = re.compile(r'\s*' + BROAD_EXCEPT + r'\s*')
+HUNK_START = re.compile(r'\+(\d+)')
 PROSE = ('.md', '.txt', '.rst', '.adoc')
 HOOKS = ('pre-commit', 'pre-push')
 HOOK_SCRIPT = '''#!/bin/sh
@@ -83,24 +89,36 @@ def changed_since(root, base):
     return sorted({name for name in (tracked + untracked).split('\0') if name and not bookkeeping(name)})
 
 
-def added_lines(root, base='HEAD'):
-    """(path, line number, text) for lines added since commit `base`, untracked files included; None without git."""
-    if git(root, 'rev-parse', '--is-inside-work-tree') is None:
-        return None
-    found, path, line_number = [], None, 0
+def _parse_diff(root, base='HEAD', untracked=None):
+    """Single-pass scan of git diff + untracked files: returns (added, removed_tests, new_tracked_flag, untracked_names) or None."""
     diff = git(root, 'diff', base, '--unified=0', '--no-color', '--no-ext-diff')
+    if diff is None and git(root, 'rev-parse', '--is-inside-work-tree') is None:
+        return None
+    found, path, line_number, removed_tests, has_new_tracked = [], None, 0, 0, False
     for line in (diff or '').splitlines():
         if line.startswith('+++ '):
             path = line[6:] if line.startswith('+++ b/') else None
         elif line.startswith('@@'):
-            match = re.search(r'\+(\d+)', line)
+            match = HUNK_START.search(line)
             line_number = int(match.group(1)) if match else 0
         elif line.startswith('+') and path:
             found.append((path, line_number, line[1:]))
             line_number += 1
-    listing = git(root, 'ls-files', '--others', '--exclude-standard') if diff is not None \
-        else git(root, 'ls-files', '--cached', '--others', '--exclude-standard')
-    for name in (listing or '').splitlines():
+        elif line.startswith('-') and not line.startswith('---'):
+            if NEW_TEST.search(line[1:]):
+                removed_tests += 1
+        elif line.startswith('new file mode '):
+            has_new_tracked = True
+    if diff is not None:
+        if untracked is None:
+            raw = git(root, 'ls-files', '--others', '--exclude-standard', '-z') or ''
+            names = [name for name in raw.split('\0') if name]
+        else:
+            names = untracked
+    else:
+        raw = git(root, 'ls-files', '--cached', '--others', '--exclude-standard', '-z') or ''
+        names = [name for name in raw.split('\0') if name]
+    for name in names:
         try:
             if (root / name).stat().st_size > 200_000:
                 continue
@@ -108,25 +126,47 @@ def added_lines(root, base='HEAD'):
         except (OSError, UnicodeDecodeError):
             continue
         found.extend((name, index, content) for index, content in enumerate(text.splitlines(), 1))
-    return found
+    return found, removed_tests, has_new_tracked, names
+
+
+def added_lines(root, base='HEAD'):
+    """(path, line number, text) for lines added since commit `base`, untracked files included; None without git."""
+    parsed = _parse_diff(root, base)
+    return None if parsed is None else parsed[0]
 
 
 def code_lines(root, lines):
     runner = Path(__file__).resolve()
-    return [(name, line_number, text) for name, line_number, text in lines
-            if not bookkeeping(name) and not name.endswith(PROSE) and (root / name).resolve() != runner]
+    allowed = {}
+    result = []
+    for name, line_number, text in lines:
+        ok = allowed.get(name)
+        if ok is None:
+            ok = not bookkeeping(name) and not name.endswith(PROSE) and (root / name).resolve() != runner
+            allowed[name] = ok
+        if ok:
+            result.append((name, line_number, text))
+    return result
 
 
-def careless_lines(root, lines):
+def careless_lines(root, lines, filtered=False):
     """'path:line: reason: text' for added lines that `verify` and `wrapup` refuse."""
-    found, last = [], (None, 0, '')
-    for name, line_number, text in code_lines(root, lines):
-        debug = DEBUG_LEFTOVER.search(text) and not (
-            re.search(r'console\.log\(', text) and (set(Path(name).parts) & {'scripts', 'tests', 'test', '__tests__', 'bin'}
-                                                    or re.search(r'\.(test|spec)\.[^.]+$', name))
-            and not re.search(r'\bdebugger\b|breakpoint\(\)|pdb\.set_trace\(', text))
-        swallowed = SWALLOWED.search(text) or text.strip() == 'pass' and last[:2] == (name, line_number - 1) \
-            and re.fullmatch(r'\s*' + BROAD_EXCEPT + r'\s*', last[2])
+    found, last, console_ok = [], (None, 0, ''), {}
+    items = lines if filtered else code_lines(root, lines)
+    for name, line_number, text in items:
+        debug = False
+        if DEBUG_LEFTOVER.search(text):
+            if CONSOLE_LOG.search(text) and not DEBUG_STRICT.search(text):
+                ok = console_ok.get(name)
+                if ok is None:
+                    ok = bool(TEST_DIRS.intersection(Path(name).parts) or TEST_FILE.search(name))
+                    console_ok[name] = ok
+                debug = not ok
+            else:
+                debug = True
+        swallowed = SWALLOWED.search(text) or (
+            text.strip() == 'pass' and last[:2] == (name, line_number - 1)
+            and bool(BROAD_EXCEPT_LINE.fullmatch(last[2])))
         reason = ('debug leftover' if debug else 'comment narrates the code or the change' if NARRATION.search(text)
                   else 'silences a check or skips a test' if SILENCED.search(text)
                   else 'catches every error and ignores it' if swallowed else None)
@@ -136,26 +176,28 @@ def careless_lines(root, lines):
     return found
 
 
-def task_scan(root, task):
+def task_scan(root, task, untracked=None):
     """What `verify` refuses in the lines and files a task added since it started; None without git."""
     base = task['baseCommit']
-    lines = added_lines(root, base)
-    if lines is None:
+    parsed = _parse_diff(root, base, untracked=untracked)
+    if parsed is None:
         return None
-    problems = careless_lines(root, lines)
-    removed = [line[1:] for line in (git(root, 'diff', base, '--unified=0', '--no-color', '--no-ext-diff') or '').splitlines()
-               if line.startswith('-') and not line.startswith('---')]
+    lines, removed_tests, has_new_tracked, untracked_names = parsed
+    code = code_lines(root, lines)
+    problems = careless_lines(root, code, filtered=True)
     # net count, so a test moved to another file is not a new one
-    tests = sum(1 for _, _, text in code_lines(root, lines) if NEW_TEST.search(text)) - sum(1 for text in removed if NEW_TEST.search(text))
+    tests = sum(1 for _, _, text in code if NEW_TEST.search(text)) - removed_tests
     limit = None if task.get('type') == 'test' else 1 if task.get('type') == 'fix' else len(task.get('acceptance') or [])
     if limit is not None and tests > limit:
         problems.append(f'{tests} new tests, and this task allows {limit}: '
                         + ('a bug gets one regression test' if task.get('type') == 'fix' else 'one per acceptance line')
                         + '. Keep the test that shows the behavior and delete the others')
-    new = (git(root, 'diff', '--name-only', '--diff-filter=A', '-z', base) or '') + '\0' + \
-        (git(root, 'ls-files', '--others', '--exclude-standard', '-z') or '')
+    new_names = set(untracked_names)
+    if has_new_tracked:
+        added_tracked = git(root, 'diff', '--name-only', '--diff-filter=A', '-z', base) or ''
+        new_names.update(name for name in added_tracked.split('\0') if name)
     problems += [f'{name}: new notes or plan document; put notes in `note {task["id"]}` and the reason for a change in its commit message'
-                 for name in sorted(set(new.split('\0'))) if name.endswith(PROSE) and NOTES_DOC.search(Path(name).name)]
+                 for name in sorted(new_names) if name.endswith(PROSE) and NOTES_DOC.search(Path(name).name)]
     return problems
 
 
@@ -264,8 +306,9 @@ def pid_alive(pid):
 class Lock:
     """Single writer for the task files, shared by the worktrees of one repository. Other commands wait for it."""
 
-    def __init__(self, root):
-        shared = (git(root, 'rev-parse', '--git-common-dir') or '').strip()  # one lock for every worktree: they share the queue
+    def __init__(self, root, common_dir=None):
+        shared = (git(root, 'rev-parse', '--git-common-dir') or '').strip() if common_dir is None else common_dir
+        self.common_dir = shared  # one lock for every worktree: they share the queue
         self.path = root / shared / 'harness.lock' if shared else root / LOCK
         self.handle = None
 
@@ -391,16 +434,18 @@ def package_command(root, check):
             raise Refused('use cwd with a single package script', 2)
         selector, args = args[1], args[2:]
         candidates = []
-        for name in walk(root, ['.']):
-            if Path(name).name == 'package.json':
-                path = root / name
-                try:
-                    data = json.loads(path.read_text())
-                except (ValueError, OSError):
-                    continue
-                if isinstance(data, dict) and (data.get('name') == selector or
-                        path.parent.resolve() == (directory / selector).resolve()):
-                    candidates.append(path.parent)
+        listed = git(root, 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', 'package.json', '*/package.json')
+        manifests = [name for name in listed.split('\0') if name] if listed is not None \
+            else [name for name in walk(root, ['.']) if Path(name).name == 'package.json']
+        for name in manifests:
+            path = root / name
+            try:
+                data = json.loads(path.read_text())
+            except (ValueError, OSError):
+                continue
+            if isinstance(data, dict) and (data.get('name') == selector or
+                    path.parent.resolve() == (directory / selector).resolve()):
+                candidates.append(path.parent)
         if len(candidates) != 1:
             raise Refused(f'package filter {selector!r} must resolve to exactly one local package', 2)
         directory = candidates[0]
@@ -473,8 +518,54 @@ def queue_at(root, ref):
         raise Refused(f'cannot read the task queue at {ref}')
 
 
+def _task_key(task):
+    return json.dumps(task, sort_keys=True, separators=(',', ':'))
+
+
+def blob_digest(path, algo='sha1', buf=None):
+    """Git-compatible blob digest with POSIX exec mode, streamed in 64 KB chunks for O(1) memory."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            target = os.fsencode(os.readlink(path))
+        except OSError:
+            return 'unreadable'
+        h = hashlib.new(algo)
+        h.update(f'blob {len(target)}\0'.encode())
+        h.update(target)
+        return f'120000:{h.hexdigest()}'
+    if stat.S_ISREG(st.st_mode):
+        mode = '100755' if (st.st_mode & 0o100) else '100644'
+        mv = memoryview(buf if buf is not None else bytearray(65536))
+        for _ in range(2):
+            h = hashlib.new(algo)
+            h.update(f'blob {st.st_size}\0'.encode())
+            total = 0
+            try:
+                with open(path, 'rb') as handle:
+                    while True:
+                        count = handle.readinto(mv)
+                        if not count:
+                            break
+                        h.update(mv[:count])
+                        total += count
+            except OSError:
+                return 'unreadable'
+            if total == st.st_size:
+                return f'{mode}:{h.hexdigest()}'
+            try:
+                st = os.lstat(path)
+            except OSError:
+                return 'unreadable'
+        return 'unreadable'
+    return None
+
+
 class State:
-    def __init__(self, root):
+    def __init__(self, root, common_dir=None):
         self.root = root
         self.tasks = load_tasks(root)
         path = root / CONFIG
@@ -482,25 +573,89 @@ class State:
         if not isinstance(self.config, dict):
             raise Refused(f'{CONFIG}: expected an object', 2)
         validate_config(self.root, self.config)
+        self._common_dir = common_dir
+        self._delivery = None
+        self._config_hash = None
         self._files_hash = None
+        self._file_digests = None
+        self._hash_algo = 'sha1'
+        self._untracked = None
+        self._changed = {}
+        self._branch = None
+        self._branches_elsewhere = None
         self._base_states = {}
         self._elsewhere = None
+        self._loaded = {}
+        if not (root / LEGACY_TASKS).exists():
+            for task in self.tasks:
+                tid = task.get('id')
+                if isinstance(tid, str):
+                    self._loaded[tid] = (root / TASKS / f'{tid}.json', _task_key(task))
         settings = delivery(self)
         self.base, self.queue = settings['base'], self.waiting_room(settings)
         if self.queue:
             tracked, waiting = {task.get('id') for task in self.tasks}, load_tasks(self.queue, '.')
+            for task in waiting:
+                tid = task.get('id')
+                if isinstance(tid, str):
+                    self._loaded[tid] = (self.queue / f'{tid}.json', _task_key(task))
             self.tasks += waiting
             for task in [task for task in waiting if task.get('id') in tracked]:
                 # the base branch gained a task with this number after this one was queued
                 renumber(self, task)
 
+    def common_dir(self):
+        if self._common_dir is None:
+            self._common_dir = (git(self.root, 'rev-parse', '--git-common-dir') or '').strip()
+        return self._common_dir
+
+    def is_git(self):
+        return bool(self.common_dir())
+
+    def branch(self):
+        if self._branch is None:
+            self._branch = current_branch(self.root)
+        return self._branch
+
+    def config_hash(self):
+        if self._config_hash is None:
+            self._config_hash = digest(self.config)
+        return self._config_hash
+
+    def untracked(self):
+        if self._untracked is None:
+            if not self.is_git():
+                return None
+            raw = git(self.root, 'ls-files', '--others', '--exclude-standard', '-z')
+            if raw is None:
+                return None
+            self._untracked = [name for name in raw.split('\0') if name]
+        return self._untracked
+
+    def changed_since(self, base):
+        if base not in self._changed:
+            if not self.is_git():
+                self._changed[base] = None
+            else:
+                tracked = git(self.root, 'diff', '--name-only', '--no-renames', '--relative', '-z', base or EMPTY_TREE)
+                others = self.untracked()
+                if tracked is None or others is None:
+                    self._changed[base] = None
+                else:
+                    names = {name for name in tracked.split('\0') if name and not bookkeeping(name)}
+                    names.update(name for name in others if not bookkeeping(name))
+                    self._changed[base] = sorted(names)
+        return self._changed[base]
+
     def waiting_room(self, settings):
         """Where tasks wait until `start`: the repository's shared git folder, so every worktree sees one queue and
         no commit or cleanup of a working tree takes a queued task along. None while tasks are committed with the
         harness itself: before the harness is on origin's base branch, and with local delivery."""
-        shared = (git(self.root, 'rev-parse', '--git-common-dir') or '').strip() if settings['mode'] == 'pr' else ''
+        if settings['mode'] != 'pr' or not settings['hasOrigin']:
+            return None
+        shared = self.common_dir()
         on_base = shared and git(self.root, 'cat-file', '-e', f'refs/remotes/origin/{settings["base"]}:{CONFIG}') is not None
-        return self.root / shared / 'harness-queue' if settings['mode'] == 'pr' and shared and on_base else None
+        return self.root / shared / 'harness-queue' if shared and on_base else None
 
     def task(self, task_id):
         for task in self.tasks:
@@ -545,36 +700,98 @@ class State:
     def base_states(self, base):
         """The task records on origin's base branch as of the last fetch, by id; None when it holds no tasks."""
         if base not in self._base_states:
-            try:
-                tasks = queue_at(self.root, f'refs/remotes/origin/{base}')
-            except Refused:
-                tasks = None
-            self._base_states[base] = None if tasks is None else {task.get('id'): task for task in tasks}
+            settings = delivery(self)
+            if settings['mode'] != 'pr' or not settings['hasOrigin']:
+                self._base_states[base] = None
+            else:
+                try:
+                    tasks = queue_at(self.root, f'refs/remotes/origin/{base}')
+                except Refused:
+                    tasks = None
+                self._base_states[base] = None if tasks is None else {task.get('id'): task for task in tasks}
         return self._base_states[base]
 
     def forget_base(self):
-        self._base_states, self._elsewhere = {}, None
+        self._base_states, self._elsewhere, self._branches_elsewhere = {}, None, None
+
+    def forget_files(self):
+        self._files_hash, self._file_digests, self._untracked, self._changed = None, None, None, {}
 
     def file_digest(self, name):
-        path = self.root / name
-        if path.is_symlink():
-            return 'symlink:' + os.readlink(path)
-        if path.is_file():
-            try:
-                return digest([hashlib.sha256(path.read_bytes()).hexdigest(), path.stat().st_mode & 0o111])
-            except OSError:
-                return 'unreadable'
-        return None
+        return blob_digest(self.root / name, algo=self._hash_algo)
 
     def file_digests(self):
-        listed = git(self.root, 'ls-files', '-z', '--cached', '--others', '--exclude-standard')
-        names = [name for name in listed.split('\0') if name] if listed is not None else walk(self.root, ['.'])
-        # Config, guidance and source always matter. fingerprintPaths only adds ignored inputs.
-        names += walk(self.root, self.config.get('fingerprintPaths') or [])
-        names += [CONFIG, 'scripts/harness.py', 'AGENTS.md']
-        names += walk(self.root, ['docs'])
-        digests = {name: self.file_digest(name) for name in sorted(set(names)) if not bookkeeping(name)}
-        return {name: value for name, value in digests.items() if value is not None}
+        if self._file_digests is not None:
+            return self._file_digests
+        extra = (walk(self.root, self.config.get('fingerprintPaths') or [])
+                 + [CONFIG, 'scripts/harness.py', 'AGENTS.md']
+                 + walk(self.root, ['docs']))
+        buf = bytearray(65536)
+        digests = {}
+        staged = None
+        if self.is_git():
+            try:
+                proc = subprocess.run(['git', 'ls-files', '--stage', '-z'], cwd=self.root,
+                                      capture_output=True, timeout=30)
+                if proc.returncode == 0:
+                    staged = proc.stdout
+            except (OSError, subprocess.TimeoutExpired):
+                staged = None
+        if staged is not None:
+            algo = 'sha1'
+            to_hash = set()
+            for entry in staged.split(b'\0'):
+                if not entry:
+                    continue
+                meta, name_b = entry.split(b'\t', 1)
+                name = name_b.decode('utf-8', 'surrogateescape')
+                if bookkeeping(name):
+                    continue
+                parts = meta.split()
+                mode, oid, stage = parts[0].decode(), parts[1].decode(), parts[2].decode()
+                if len(oid) == 64:
+                    algo = 'sha256'
+                if stage != '0' or mode == '160000':
+                    to_hash.add(name)
+                else:
+                    digests[name] = f'{mode}:{oid}'
+            self._hash_algo = algo
+            diff_cmd = ['git', *(('-c', 'core.filemode=true') if os.name != 'nt' else ()),
+                        'diff-files', '--name-only', '--relative', '-z']
+            try:
+                dirty = subprocess.run(diff_cmd, cwd=self.root, capture_output=True, timeout=30)
+                if dirty.returncode == 0:
+                    for item in dirty.stdout.split(b'\0'):
+                        if item:
+                            name = item.decode('utf-8', 'surrogateescape')
+                            if not bookkeeping(name):
+                                to_hash.add(name)
+                else:
+                    to_hash.update(digests)
+            except (OSError, subprocess.TimeoutExpired):
+                to_hash.update(digests)
+            for name in self.untracked() or ():
+                if not bookkeeping(name):
+                    to_hash.add(name)
+            for name in extra:
+                if name not in digests and not bookkeeping(name):
+                    to_hash.add(name)
+            for name in to_hash:
+                value = blob_digest(self.root / name, algo=algo, buf=buf)
+                if value is None:
+                    digests.pop(name, None)
+                else:
+                    digests[name] = value
+        else:
+            names = walk(self.root, ['.']) + extra
+            for name in sorted(set(names)):
+                if bookkeeping(name):
+                    continue
+                value = blob_digest(self.root / name, algo=self._hash_algo, buf=buf)
+                if value is not None:
+                    digests[name] = value
+        self._file_digests = digests
+        return digests
 
     def files_hash(self):
         if self._files_hash is None:
@@ -594,9 +811,14 @@ class State:
                 path = self.queue / name
             elif self.queue:
                 (self.queue / name).unlink(missing_ok=True)
+            key = _task_key(task)
+            prev = None if migrating else self._loaded.get(task['id'])
+            if prev == (path, key) and path.exists():
+                continue
             path.parent.mkdir(parents=True, exist_ok=True)
             if not path.exists() or read_json(path) != task:
                 write_json(path, task)
+            self._loaded[task['id']] = (path, key)
         (self.root / LEGACY_TASKS).unlink(missing_ok=True)
 
 
@@ -607,8 +829,11 @@ def walk(root, entries):
         if base.is_file():
             names.append(Path(entry).as_posix())
         for directory, subdirs, files in os.walk(base):
-            subdirs[:] = [name for name in subdirs if name not in SKIP_DIRS]
-            names.extend((Path(directory) / name).relative_to(root).as_posix() for name in files)
+            rel_dir = Path(directory).relative_to(root).as_posix()
+            subdirs[:] = [name for name in subdirs if name not in SKIP_DIRS
+                          and not (rel_dir == 'docs' and name in ('runs', 'tasks'))]
+            prefix = '' if rel_dir == '.' else rel_dir + '/'
+            names.extend(prefix + name for name in files)
     return names
 
 
@@ -625,7 +850,7 @@ def stale_reason(state, task):
         return 'evidence predates this harness version'
     if evidence.get('taskHash') != task_hash(task):
         return 'definition changed after verify'
-    if evidence.get('configHash') != digest(state.config):
+    if evidence.get('configHash') != state.config_hash():
         return 'config changed after verify'
     if evidence.get('filesHash') != state.files_hash():
         return 'files changed after verify'
@@ -812,20 +1037,28 @@ def shorten(text, width=90):
 
 def delivery(state):
     """How finished work reaches the base branch: 'pr' (branch, pull request, merge) needs an origin remote."""
+    if state._delivery is not None:
+        return state._delivery
     config = state.config.get('delivery')
     config = config if isinstance(config, dict) else {}
     root = state.root
-    remote_head = (git(root, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD') or '').strip()
-    base = config.get('base') or config.get('defaultBranch') or (remote_head.split('/', 1)[1] if '/' in remote_head else 'main')
     wanted = config.get('mode') or ('local' if config.get('requirePR') is False else 'pr')
-    has_origin = git(root, 'remote', 'get-url', 'origin') is not None
-    return {'mode': wanted, 'wanted': wanted, 'hasOrigin': has_origin, 'base': base,
+    base = config.get('base') or config.get('defaultBranch')
+    if not base:
+        if wanted == 'pr':
+            remote_head = (git(root, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD') or '').strip()
+            base = remote_head.split('/', 1)[1] if '/' in remote_head else 'main'
+        else:
+            base = 'main'
+    has_origin = (git(root, 'remote', 'get-url', 'origin') is not None) if wanted == 'pr' else False
+    state._delivery = {'mode': wanted, 'wanted': wanted, 'hasOrigin': has_origin, 'base': base,
             'autoMerge': config.get('autoMerge') is True, 'autoPublish': config.get('autoPublish') is True,
             'merge': config.get('merge') if config.get('merge') in ('squash', 'merge', 'rebase') else 'squash',
             # one `done` call waits this long, below the 2-minute command limit common in agent tools
             'wait': float(config.get('checksWaitSeconds', 90)),
             'poll': float(os.environ.get('HARNESS_POLL_SECONDS', '10')),
             'register': float(os.environ.get('HARNESS_CHECKS_REGISTER_SECONDS', '60'))}
+    return state._delivery
 
 
 def same_task(theirs, ours):
@@ -870,17 +1103,27 @@ def branch_name(task):
     return f'{task.get("type") or "feat"}/{str(task.get("id")).lower()}-{slug or "task"}'
 
 
+TASK_BRANCH = re.compile(rf'(?:{"|".join(TYPES)})/(f\d{{3,}})-.+')
+
+
 def branches_elsewhere(state):
     """Task branches, local or fetched from origin, whose task this queue does not know or shows as not started."""
-    here, known = current_branch(state.root), {task.get('id'): task.get('state') for task in state.tasks}
-    refs = git(state.root, 'for-each-ref', '--format=%(refname:lstrip=2)', 'refs/heads', 'refs/remotes/origin') or ''
+    if state._branches_elsewhere is not None:
+        return state._branches_elsewhere
+    if not state.is_git():
+        state._branches_elsewhere = []
+        return state._branches_elsewhere
+    here, known = state.branch(), {task.get('id'): task.get('state') for task in state.tasks}
+    ref_roots = ('refs/heads', 'refs/remotes/origin') if delivery(state)['hasOrigin'] else ('refs/heads',)
+    refs = git(state.root, 'for-each-ref', '--format=%(refname:lstrip=2)', *ref_roots) or ''
     found = set()
     for ref in refs.split():
         name = ref[len('origin/'):] if ref.startswith('origin/') else ref
-        match = re.fullmatch(rf'(?:{"|".join(TYPES)})/(f\d{{3,}})-.+', name)
+        match = TASK_BRANCH.fullmatch(name)
         if match and name != here and known.get(match.group(1).upper(), 'not_started') == 'not_started':
             found.add(name)
-    return sorted(found)
+    state._branches_elsewhere = sorted(found)
+    return state._branches_elsewhere
 
 
 def ensure_hooks(root):
@@ -919,11 +1162,12 @@ def ensure_hooks(root):
     return notes
 
 
-def worktree_branches(root):
+def worktree_branches(root, here=None):
     """Branches checked out in the other worktrees of this repository."""
     listed = git(root, 'worktree', 'list', '--porcelain') or ''
+    current = current_branch(root) if here is None else here
     return {line[len('branch refs/heads/'):] for line in listed.splitlines()
-            if line.startswith('branch refs/heads/')} - {current_branch(root)}
+            if line.startswith('branch refs/heads/')} - {current}
 
 
 def next_id(state):
@@ -1044,7 +1288,7 @@ def prepare_branch(state, task, settings, fresh):
     unpushed = (git(root, 'rev-list', '--count', f'origin/{base}..{base}') or '0').strip()
     if unpushed not in ('', '0'):
         notes.append(f'note: local {base} has {unpushed} commits that are not on origin; they are not part of this branch')
-    if current_branch(root) != name:
+    if state.branch() != name:
         hidden = carried = []
         if resuming:
             # A record that is untracked here and tracked there would stop the switch; the copy in memory is newer.
@@ -1066,8 +1310,14 @@ def prepare_branch(state, task, settings, fresh):
         try:
             git_or_refuse(root, *command)
         except Refused:
+            state._loaded.clear()
             state.save()
             raise
+        state._branch = name
+        state._branches_elsewhere = None
+        state._elsewhere = None
+        state._loaded.clear()
+        state.forget_files()
         if resuming:
             keep = {item['id']: item for item in state.tasks
                     if item is task or f'{TASKS}/{item["id"]}.json' in carried
@@ -1118,10 +1368,10 @@ def cmd_status(root, args):
     state = State(root)
     found = problems(state)
     here, elsewhere = None, []
-    if git(root, 'rev-parse', '--is-inside-work-tree') is None:
+    if not state.is_git():
         print('git: not a repository')
     else:
-        here = current_branch(root) or 'detached'
+        here = state.branch() or 'detached'
         head = (git(root, 'rev-parse', '--short', 'HEAD') or '').strip() or 'no commits'
         changed = (git(root, 'status', '--porcelain') or '').splitlines()
         print(f'git: {here} @ {head}, ' + (f'{len(changed)} uncommitted paths' if changed else 'clean'))
@@ -1130,7 +1380,7 @@ def cmd_status(root, args):
         if settings['mode'] == 'pr':
             merge = 'merges after the checks pass' if settings['autoMerge'] else 'waits for the owner to merge'
             print(f'delivery: pull requests into {settings["base"]}; {approval}; `done` {merge}')
-            elsewhere, held = branches_elsewhere(state), worktree_branches(root)
+            elsewhere, held = branches_elsewhere(state), worktree_branches(root, here=state.branch())
             if set(elsewhere) & held:
                 print('in progress in other worktrees: ' + ', '.join(sorted(set(elsewhere) & held)[:3]))
             elsewhere = [name for name in elsewhere if name not in held]  # a queue that lives on a task branch is not shown here
@@ -1149,8 +1399,14 @@ def cmd_status(root, args):
         print(f'last wrapup: {"clean" if last.get("clean") else "not clean"} at {last.get("at")}'
               + ''.join(f'; {problem}' for problem in (last.get('problems') or [])[:3])
               + (f'; note: {last["note"]}' if last.get('note') else ''))
+    by_state = {name: [] for name in STATES}
+    for task in sorted(state.tasks, key=number):
+        bucket = by_state.get(task.get('state'))
+        if bucket is not None:
+            bucket.append(task)
+    in_progress = sorted(by_state['active'] + by_state['verified'], key=number)
     checks = state.checks()
-    for task in state.with_state('active', 'verified'):
+    for task in in_progress:
         print(f'{task["state"]}: {task["id"]} {task.get("behavior")}')
         if task.get('branch'):
             print(f'  branch: {task["branch"]}' + (f' (you are on {here}: `git switch {task["branch"]}`)'
@@ -1172,27 +1428,29 @@ def cmd_status(root, args):
             print(f'  failed verifies in a row: {task["failedVerifies"]}')
         for note in (task.get('notes') or [])[-3:]:
             print(f'  note: {note}')
-    for task in state.with_state('passing'):
+    for task in by_state['passing']:
         if unmerged(state, task):
             print(f'waiting for merge: {task["id"]} on {task["delivery"].get("branch")}; '
                   f'`done {task["id"]}` checks the pull request and merge status')
     ready = state.ready()
+    ready_ids = {task.get('id') for task in ready}
     if ready:
         print('ready: ' + '; '.join(f'{task["id"]} {task.get("behavior")}' for task in ready[:3])
               + (f' (+{len(ready) - 3} more)' if len(ready) > 3 else ''))
-    waiting = [task for task in state.with_state('not_started') if task not in ready and task['id'] not in state.elsewhere()]
+    waiting = [task for task in by_state['not_started']
+               if task.get('id') not in ready_ids and task['id'] not in state.elsewhere()]
     if waiting:
         print('waiting: ' + '; '.join(
             f'{task["id"]} on ' + ', '.join(dep for dep in task.get('dependsOn') or [] if not state.satisfied(dep))
             for task in waiting[:3]) + (f' (+{len(waiting) - 3} more)' if len(waiting) > 3 else ''))
-    for task in state.with_state('blocked'):
+    for task in by_state['blocked']:
         print(f'blocked: {task["id"]} {task.get("blockedReason")}')
-    dropped = {task['id'] for task in state.with_state('dropped')}
-    for task in state.with_state('not_started', 'blocked'):
+    dropped = {task['id'] for task in by_state['dropped']}
+    for task in sorted(by_state['not_started'] + by_state['blocked'], key=number):
         gone = [dep for dep in task.get('dependsOn') or [] if dep in dropped]
         if gone:
             print(f'attention: {task["id"]} depends on dropped {", ".join(gone)}; `edit {task["id"]} --after ...`')
-    for task in state.with_state('passing'):
+    for task in by_state['passing']:
         reason = stale_reason(state, task)
         if reason:
             print(f'attention: {task["id"]} passing but {reason}; `reopen {task["id"]}` or restore the definition')
@@ -1201,9 +1459,9 @@ def cmd_status(root, args):
             print(f'attention: legacy {legacy}; move what is still true into task notes or docs/PROJECT.md, then delete it')
     for problem in found:
         print(f'problem: {problem}')
-    counts = {name: len(state.with_state(name)) for name in STATES}
+    counts = {name: len(by_state[name]) for name in STATES}
     print('tasks: ' + ', '.join(f'{count} {name.replace("_", " ")}' for name, count in counts.items() if count) if state.tasks else 'tasks: none')
-    if elsewhere and not state.with_state('active', 'verified'):
+    if elsewhere and not in_progress:
         print(f'next: `git switch {elsewhere[0]}`, then `status` there')
     else:
         print('next: ' + next_step(state, found))
@@ -1290,8 +1548,8 @@ def check_references(state, task_id, checks=None, deps=None):
 
 
 def cmd_add(root, args):
-    with Lock(root):
-        state = State(root)
+    with Lock(root) as lock:
+        state = State(root, common_dir=lock.common_dir)
         check_references(state, None, args.check, args.after)
         task = {'id': f'F{next_id(state):03d}', 'type': args.type, 'behavior': args.behavior, 'acceptance': args.accept,
                 'dependsOn': args.after, 'state': 'not_started', 'verification': args.check,
@@ -1304,8 +1562,8 @@ def cmd_add(root, args):
 
 
 def cmd_edit(root, args):
-    with Lock(root):
-        state = State(root)
+    with Lock(root) as lock:
+        state = State(root, common_dir=lock.common_dir)
         task = state.task(args.id)
         before = task_hash(task)
         if args.behavior is not None:
@@ -1339,8 +1597,8 @@ def cmd_edit(root, args):
 
 
 def transition(root, task_id, change):
-    with Lock(root):
-        state = State(root)
+    with Lock(root) as lock:
+        state = State(root, common_dir=lock.common_dir)
         task = state.task(task_id)
         message = change(state, task)
         state.save()
@@ -1364,7 +1622,7 @@ def begin_work(state, task, fresh):
         notes = []
         if fresh or not task.get('baseCommit'):  # a restart keeps the commit the task began from, and so what it changed
             task['baseCommit'] = head_commit(state.root)
-    if git(state.root, 'rev-parse', '--is-inside-work-tree') is not None:
+    if state.is_git():
         notes += ensure_hooks(state.root)
     return notes
 
@@ -1428,7 +1686,7 @@ def require_task_branch(state, task, settings):
         return
     if not settings['hasOrigin']:
         raise Refused('pull-request delivery needs an origin remote; local delivery requires explicit configuration')
-    here, expected = current_branch(state.root), task.get('branch')
+    here, expected = state.branch(), task.get('branch')
     if expected and here != expected:
         raise Refused(f'{task["id"]} is built on {expected}, but you are on {here or "a detached HEAD"}: `git switch {expected}`')
     if not expected and here == settings['base']:
@@ -1438,8 +1696,9 @@ def require_task_branch(state, task, settings):
 
 
 def cmd_verify(root, args):
-    with Lock(root):
-        state = State(root)
+    with Lock(root) as lock:
+        common_dir = lock.common_dir
+        state = State(root, common_dir=common_dir)
         task = state.task(args.id)
         others = [other['id'] for other in state.with_state('active', 'verified') if other is not task]
         if task.get('state') not in ('active', 'verified') or others:
@@ -1448,7 +1707,7 @@ def cmd_verify(root, args):
         require_task_branch(state, task, delivery(state))
         require_dependencies(state, task)
         checks = state.checks()
-        order = run_order(state, task, changed_since(root, task['baseCommit']) if task.get('baseCommit') else None)
+        order = run_order(state, task, state.changed_since(task['baseCommit']) if task.get('baseCommit') else None)
         missing = [check_id for check_id in order if check_id not in checks]
         if missing:
             raise Refused(f'checks not defined in {CONFIG}: {", ".join(missing)}', 2)
@@ -1467,7 +1726,7 @@ def cmd_verify(root, args):
             print('next: ' + after_verify(state, task))
             return 0
         started, definition = now(), task_hash(task)
-        configuration = digest(state.config)
+        configuration = state.config_hash()
         try:  # without --proof, the proof recorded earlier stays while the task is unchanged and its checks still run
             earlier = [f'{key}={value}' for key, value in (previous.get('proof') or {}).items()
                        if previous.get('taskHash') == definition]
@@ -1493,9 +1752,10 @@ def cmd_verify(root, args):
         else:
             result = run_check(root, checks[check_id], runs / f'{task["id"]}-{stamp}-{check_id}.log')
             results.append(dict(result, inputs=inputs) if inputs else result)
+    state.forget_files()
     path_rules = [rule for rule in task.get('keep') or [] if is_path_rule(rule)]
     if path_rules:
-        touched = changed_since(root, task.get('baseCommit'))
+        touched = state.changed_since(task.get('baseCommit'))
         if touched is None:
             results.append({'id': 'keep', 'outcome': 'failed', 'exit': 1, 'seconds': 0.0,
                             'log': f'{RUNS}/{task["id"]}-{stamp}-keep.log'})
@@ -1507,31 +1767,31 @@ def cmd_verify(root, args):
                 keep_log.write_text(''.join(f'changed a must-not-change path: {hit}\n' for hit in hits), encoding='utf-8')
             results.append({'id': 'keep', 'outcome': 'failed' if hits else 'passed', 'exit': 1 if hits else 0,
                             'seconds': 0.0, 'log': keep_log.relative_to(root).as_posix() if hits else ''})
-    problems = task_scan(root, task) if task.get('baseCommit') else None
+    problems = task_scan(root, task, untracked=state.untracked()) if task.get('baseCommit') else None
     if problems:
         scan_log = runs / f'{task["id"]}-{stamp}-scan.log'
         scan_log.write_text(''.join(problem + '\n' for problem in problems), encoding='utf-8')
         results.append({'id': 'scan', 'outcome': 'failed', 'exit': 1, 'seconds': 0.0,
                         'log': scan_log.relative_to(root).as_posix()})
-    after = state.file_digests()
-    changed = sorted(name for name in set(before) | set(after) if before.get(name) != after.get(name))
-    passed = not changed and all(result['outcome'] == 'passed' for result in results)
-    with Lock(root):
-        state = State(root)
+    with Lock(root, common_dir=common_dir):
+        state = State(root, common_dir=common_dir)
         task = state.task(args.id)
         if (task.get('evidence') or {}).get('at') != started or task.get('state') not in ('active', 'verified'):
             raise Refused(f'{task["id"]} changed while its checks ran (now {task.get("state")}); '
                           f'this result was not recorded, logs are in {RUNS}/')
+        after = state.file_digests()
+        changed = sorted(name for name in set(before) | set(after) if before.get(name) != after.get(name))
+        passed = not changed and all(result['outcome'] == 'passed' for result in results)
         try:
             require_dependencies(state, task)
         except Refused as error:
             passed = False
             print(f'verification rejected: {error}')
-        if task_hash(task) != definition or digest(state.config) != configuration or state.file_digests() != after:
+        if task_hash(task) != definition or state.config_hash() != configuration:
             passed = False
             print('verification rejected: task, config or files changed during checks')
         task['evidence'] = {'version': 3, 'status': 'passed' if passed else 'failed', 'at': started,
-                            'checks': results, 'taskHash': definition, 'filesHash': digest(after),
+                            'checks': results, 'taskHash': definition, 'filesHash': state.files_hash(),
                             'configHash': configuration, 'proof': proof}
         if previous.get('review'):  # a review stays valid until a file it covers changes
             task['evidence']['review'] = previous['review']
@@ -1589,8 +1849,9 @@ def parse_proof(items, task, checks=None, manual=False):
 
 def cmd_done(root, args):
     resumed = merged = False
-    with Lock(root):
-        state = State(root)
+    with Lock(root) as lock:
+        common_dir = lock.common_dir
+        state = State(root, common_dir=common_dir)
         task = state.task(args.id)
         settings = delivery(state)
         info = task.get('delivery') or {}
@@ -1648,11 +1909,11 @@ def cmd_done(root, args):
                 return 0
     if merged:
         base = info.get('base') or settings['base']
-        if current_branch(root) != info.get('branch') or info.get('branch') == base:
+        if state.branch() != info.get('branch') or info.get('branch') == base:
             print(f'{args.id} is already merged into {base}')
             return 0
-        return finish_merge(root, args.id, info['branch'], base, pr['url'], pr.get('headRefOid'))
-    return deliver(root, task['id'], settings, resumed)
+        return finish_merge(root, args.id, info['branch'], base, pr['url'], pr.get('headRefOid'), common_dir=common_dir)
+    return deliver(root, task['id'], settings, resumed, state=state)
 
 
 def task_commits(root, base, branch):
@@ -1731,9 +1992,10 @@ def wait_for_checks(root, number_, settings):
         time.sleep(settings['poll'])
 
 
-def deliver(root, task_id, settings, resumed):
+def deliver(root, task_id, settings, resumed, state=None):
     """Push the task branch, open its pull request, wait for the checks, and merge the verified commit."""
-    state = State(root)
+    state = state or State(root)
+    common_dir = state.common_dir()
     task = state.task(task_id)
     info = task['delivery']
     branch, base = info['branch'], info.get('base') or settings['base']
@@ -1747,7 +2009,8 @@ def deliver(root, task_id, settings, resumed):
                     f'refs/remotes/origin/{base}...HEAD', '--', TASKS) or ''
         swept = [] if migrating else [name for name in added.split('\0')
                                       if name != own and RECORD.fullmatch(name)]
-        if current_branch(root) == branch:
+        committed_here = False
+        if state.branch() == branch:
             for name in swept:
                 git_or_refuse(root, 'rm', '--cached', '--quiet', '--ignore-unmatch', '--', name)
             # Edits to records git already tracks go along, except the record of a task that has a branch of its
@@ -1762,24 +2025,27 @@ def deliver(root, task_id, settings, resumed):
                                  f'refs/remotes/origin/{base}...HEAD', '--', TASKS) or '').split('\0'):
                     if name in apart:
                         git_or_refuse(root, 'reset', '--quiet', fork, '--', name)
-            for name in (git(root, 'diff', '--name-only', '-z', '--', TASKS) or '').split('\0'):
-                if name and name not in apart:
-                    git_or_refuse(root, 'add', '--', name)
-            git_or_refuse(root, 'add', '--', own)
+            staged_names = {name for name in (git(root, 'diff', '--name-only', '-z', '--', TASKS) or '').split('\0')
+                            if name and name not in apart}
+            staged_names.add(own)
+            git_or_refuse(root, 'add', '--', *sorted(staged_names))
             if git(root, 'ls-files', '--error-unmatch', LEGACY_TASKS) is not None:
                 git_or_refuse(root, 'add', '-A', '--', LEGACY_TASKS)
             if git(root, 'diff', '--cached', '--quiet') is None:
                 git_or_refuse(root, 'commit', '--quiet', '-m', f'chore: mark {task_id} passing')
-        current = State(root)
-        reason = verification_reason(current, current.task(task_id))
-        if reason:
-            raise Refused(f'fresh verification needed: {reason}')
+                committed_here = True
+        if committed_here:
+            current = State(root, common_dir=common_dir)
+            reason = verification_reason(current, current.task(task_id))
+            if reason:
+                raise Refused(f'fresh verification needed: {reason}')
         git_or_refuse(root, 'push', '--quiet', '-u', 'origin', f'{branch}:{branch}')
     except Refused as error:
         print(f'{task_id} is passing locally but not delivered: {error}')
         print(f'next: fix the push problem, then `done {task_id}` again')
         return 1
     head = (git(root, 'rev-parse', f'refs/heads/{branch}') or '').strip()
+    import shutil
     if not shutil.which('gh'):
         print(f'{task_id} is pushed to {branch}, but the GitHub CLI (gh) is not installed: '
               f'install it, run `gh auth login`, then `done {task_id}` again')
@@ -1813,8 +2079,8 @@ def deliver(root, task_id, settings, resumed):
             return 1
         if outcome == 'fail':
             names = ', '.join(f'{check.get("name")} ({check.get("link")})' for check in checks)
-            with Lock(root):
-                state = State(root)
+            with Lock(root, common_dir=common_dir):
+                state = State(root, common_dir=common_dir)
                 failed = state.task(task_id)
                 failed['state'] = 'active'
                 failed.setdefault('notes', []).append(f'{now()[:10]} checks failed on {pr["url"]}: {names}')
@@ -1828,7 +2094,7 @@ def deliver(root, task_id, settings, resumed):
             print(f'next: `done {task_id}` again to check delivery')
             return 1
         print('checks: ' + (', '.join(f'{check.get("name")} {check.get("bucket")}' for check in checks) or 'none reported'))
-        current = State(root)
+        current = State(root, common_dir=common_dir)
         reason = verification_reason(current, current.task(task_id))
         if reason:
             raise Refused(f'fresh verification needed before merge: {reason}')
@@ -1847,10 +2113,10 @@ def deliver(root, task_id, settings, resumed):
             print(f'next: a required approval needs the user; a conflict needs `git merge origin/{base}`, `reopen {task_id}`, '
                   f'verify and `done`; a merge queue or new checks need `done {task_id}` again later')
             return 1
-    return finish_merge(root, task_id, branch, base, pr['url'], pr.get('headRefOid'))
+    return finish_merge(root, task_id, branch, base, pr['url'], pr.get('headRefOid'), common_dir=common_dir)
 
 
-def finish_merge(root, task_id, branch, base, url, merged_head):
+def finish_merge(root, task_id, branch, base, url, merged_head, common_dir=None):
     """Clean up only the exact branch head GitHub confirmed merged, preserving later user work."""
     local_head = (git(root, 'rev-parse', '--verify', '--quiet', f'refs/heads/{branch}') or '').strip()
     if local_head and (not merged_head or local_head != merged_head):
@@ -1859,27 +2125,31 @@ def finish_merge(root, task_id, branch, base, url, merged_head):
         raise Refused('PR is merged, but local files have edits; preserve and reconcile before switching to base')
     if git(root, 'status', '--porcelain', '--untracked-files=no', '--', f'{TASKS}/{task_id}.json', LEGACY_TASKS):
         raise Refused('PR is merged, but local task state has edits; preserve and reconcile them before switching to base')
-    held = base in worktree_branches(root)  # another worktree has the base branch: this one follows origin, detached
+    here = current_branch(root)
+    held = base in worktree_branches(root, here=here)  # another worktree has the base branch: this one follows origin, detached
     if held:
         git(root, 'fetch', '--quiet', 'origin', base)
         pulled = git(root, 'switch', '--detach', f'refs/remotes/origin/{base}')
+        if pulled is not None:
+            here = ''
     else:
-        if current_branch(root) != base and git(root, 'switch', base) is None:
-            git(root, 'switch', '-c', base, f'origin/{base}')
+        if here != base:
+            if git(root, 'switch', base) is not None or git(root, 'switch', '-c', base, f'origin/{base}') is not None:
+                here = base
         pulled = git(root, 'pull', '--ff-only', '--quiet', 'origin', base)
-    if current_branch(root) != branch:
-        if pulled is not None and current_branch(root) in (base, ''):
+    if here != branch:
+        if pulled is not None and here in (base, ''):
             git(root, 'branch', '-D', branch)
         git(root, 'branch', '-D', '-r', f'origin/{branch}')
     print(f'{task_id} merged into {base}' + (f': {url}' if url else ''))
     if held:
         print(f'note: {base} is checked out in another worktree; this one is now at origin/{base}, without a branch'
               if pulled is not None else f'note: could not move to origin/{base}; run `git switch --detach origin/{base}`')
-    elif current_branch(root) != base:
+    elif here != base:
         print(f'note: could not switch to {base}; run `git switch {base}` and `git pull --ff-only origin {base}`')
     elif pulled is None:
         print(f'note: could not fast-forward local {base}; run `git pull --ff-only origin {base}`')
-    ready = State(root).ready()
+    ready = State(root, common_dir=common_dir).ready()
     print('next: ' + (f'`start {ready[0]["id"]}`' if ready else '`status`'))
     return 0
 
@@ -1891,7 +2161,7 @@ def cmd_check(root, args):
     if not selected:
         raise Refused('no required checks configured; declare them in docs/config.json', 2)
     if args.since and not args.ids:
-        changed = changed_since(root, args.since)
+        changed = state.changed_since(args.since)
         if changed is None:
             print(f'cannot read the changes since {args.since}: running every required check')
         else:
@@ -1901,7 +2171,7 @@ def cmd_check(root, args):
     unknown = set(selected) - set(checks)
     if unknown:
         raise Refused('unknown checks: ' + ', '.join(sorted(unknown)), 2)
-    before, configuration = state.file_digests(), digest(state.config)
+    before, configuration = state.file_digests(), state.config_hash()
     runs = root / RUNS
     runs.mkdir(parents=True, exist_ok=True)
     stamp = time.time_ns()
@@ -1910,8 +2180,8 @@ def cmd_check(root, args):
         print(f'{result["id"]}: {result["outcome"]}' + (f' (log {result["log"]})' if result['log'] else ''))
         if result['outcome'] != 'passed':
             print(tail(root / result['log']))
-    after = State(root)
-    changed = before != after.file_digests() or configuration != digest(after.config)
+    after = State(root, common_dir=state.common_dir())
+    changed = before != after.file_digests() or configuration != after.config_hash()
     if changed:
         print('check failed: inputs changed during checks')
     return int(changed or any(result['outcome'] != 'passed' for result in results))
@@ -1943,7 +2213,7 @@ def risky_paths(state, task):
     patterns = (state.config.get('review') or {}).get('paths') or []
     if not patterns:
         return []
-    changed = changed_since(state.root, task['baseCommit']) if task.get('baseCommit') else None
+    changed = state.changed_since(task['baseCommit']) if task.get('baseCommit') else None
     return None if changed is None else [name for name in changed if matches(name, patterns)]
 
 
@@ -1954,17 +2224,19 @@ def needs_review(state, task):
 def review_hash(state, task):
     """Digest of the files a review covers: the changed files on review paths, or every changed file when the
     task changed none of those. Without git or a starting commit it covers every file."""
-    changed = changed_since(state.root, task['baseCommit']) if task.get('baseCommit') else None
+    changed = state.changed_since(task['baseCommit']) if task.get('baseCommit') else None
     if changed is None:
         return state.files_hash()
-    scope = risky_paths(state, task) or changed
+    patterns = (state.config.get('review') or {}).get('paths') or []
+    scope = [name for name in changed if matches(name, patterns)] if patterns else []
+    scope = scope or changed
     return digest({name: state.file_digest(name) for name in scope})
 
 
 def review_passed(state, task):
     review = (task.get('evidence') or {}).get('review') or {}
     return (review.get('result') == 'pass' and review.get('scopeHash') == review_hash(state, task)
-            and review.get('taskHash') == task_hash(task) and review.get('configHash') == digest(state.config)
+            and review.get('taskHash') == task_hash(task) and review.get('configHash') == state.config_hash()
             and review.get('proofHash') == digest((task.get('evidence') or {}).get('proof')))
 
 
@@ -1999,14 +2271,17 @@ def after_verify(state, task):
 
 def referenced_rows(root, refs):
     """The table rows under docs/ that a task refers to, so reading the task needs no other file."""
+    if not refs:
+        return []
+    patterns = [re.compile(rf'\|\s*{re.escape(ref)}\s*\|') for ref in refs]
     lines = []
-    for path in sorted((root / 'docs').rglob('*.md')) if refs else []:
+    for path in sorted((root / 'docs').rglob('*.md')):
         if RUNS not in path.relative_to(root).as_posix():
             try:
                 lines += path.read_text(encoding='utf-8').splitlines()
             except (OSError, UnicodeDecodeError):
                 pass
-    return [line.strip() for ref in refs for line in lines if re.match(rf'\|\s*{re.escape(ref)}\s*\|', line)]
+    return [line.strip() for pattern in patterns for line in lines if pattern.match(line)]
 
 
 def cmd_review(root, args):
@@ -2024,7 +2299,7 @@ def cmd_review(root, args):
         task['evidence']['proof'] = proof
         task['evidence']['review'] = {'result': args.result, 'by': args.by, 'summary': args.summary,
                                       'at': now(), 'scopeHash': review_hash(state, task), 'taskHash': task_hash(task),
-                                      'configHash': digest(state.config), 'proofHash': digest(proof)}
+                                      'configHash': state.config_hash(), 'proofHash': digest(proof)}
         task.setdefault('notes', []).append(f'{now()[:10]} review {args.result} by {args.by}: {args.summary}')
         if args.result == 'fail':
             task['state'] = 'active'
@@ -2057,10 +2332,11 @@ def cmd_wrapup(root, args):
     if pending and not args.note:
         found.append(f'{len(pending)} uncommitted paths and no --note explaining them')
     settings = delivery(state)
-    if settings['mode'] == 'pr' and pending and current_branch(root) == settings['base']:
+    if settings['mode'] == 'pr' and pending and state.branch() == settings['base']:
         found.append(f'uncommitted changes on {settings["base"]}, which changes only through pull requests; move them to a task')
-    with Lock(root):
-        state = State(root)
+    common_dir = state.common_dir()
+    with Lock(root, common_dir=common_dir):
+        state = State(root, common_dir=common_dir)
         for task in state.with_state('active', 'verified'):
             task.setdefault('notes', []).append(f'{now()[:10]} {args.note}')
         state.save()
@@ -2089,24 +2365,42 @@ def cmd_hook(root, args):
         return 0
     if not (root / CONFIG).exists():
         return 0
-    state = State(root)
     if args.name == 'pre-push':
-        settings = delivery(state)
-        if settings['mode'] != 'pr' or os.environ.get('HARNESS_BASE_PUSH') == '1':
+        if os.environ.get('HARNESS_BASE_PUSH') == '1':
             return 0
+        load_tasks(root)
+        config = read_json(root / CONFIG)
+        if not isinstance(config, dict):
+            raise Refused(f'{CONFIG}: expected an object', 2)
+        validate_config(root, config)
+        dcfg = config.get('delivery') if isinstance(config.get('delivery'), dict) else {}
+        mode = dcfg.get('mode') or ('local' if dcfg.get('requirePR') is False else 'pr')
+        if mode != 'pr':
+            return 0
+        base = dcfg.get('base') or dcfg.get('defaultBranch')
+        if not base:
+            remote_head = (git(root, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD') or '').strip()
+            base = remote_head.split('/', 1)[1] if '/' in remote_head else 'main'
         for line in sys.stdin:  # one line per ref: <local ref> <local sha> <remote ref> <remote sha>
             fields = line.split()
-            if len(fields) == 4 and fields[2] == f'refs/heads/{settings["base"]}':
-                print(f'Blocked by the harness: {settings["base"]} changes only through pull requests. '
+            if len(fields) == 4 and fields[2] == f'refs/heads/{base}':
+                print(f'Blocked by the harness: {base} changes only through pull requests. '
                       'Finish the task with: python3 scripts/harness.py done ID', file=sys.stderr)
                 return 1
+        return 0
+    load_tasks(root)
+    config = read_json(root / CONFIG)
+    if not isinstance(config, dict):
+        raise Refused(f'{CONFIG}: expected an object', 2)
+    validate_config(root, config)
+    selected = [check for check in config.get('checks') or []
+                if isinstance(check, dict) and check.get('precommit') and check.get('id') and check.get('argv')]
+    if not selected:
         return 0
     runs = root / RUNS
     runs.mkdir(parents=True, exist_ok=True)
     stamp = now().replace('-', '').replace(':', '')
-    results = [run_check(root, check, runs / f'precommit-{stamp}-{check["id"]}.log')
-               for check in state.config.get('checks') or []
-               if isinstance(check, dict) and check.get('precommit') and check.get('id') and check.get('argv')]
+    results = [run_check(root, check, runs / f'precommit-{stamp}-{check["id"]}.log') for check in selected]
     failed = [result for result in results if result['outcome'] != 'passed']
     for result in failed:
         print(f'pre-commit: {result["id"]} {result["outcome"]} (exit {result["exit"]}), log {result["log"]}\n'
