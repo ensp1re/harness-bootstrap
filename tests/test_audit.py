@@ -101,6 +101,21 @@ class EvidenceAudit(unittest.TestCase):
         code, out = repo.run('wrapup', '--note', 'done')
         self.assertEqual(code, 0, out)
 
+    def test_git_index_fingerprint_survives_commit_and_catches_racy_or_symlink_edits(self):
+        repo = self.ready()
+        repo.write('src/app.txt', 'v1\n')
+        (repo.root / 'src/link').symlink_to('app.txt')
+        self.assertEqual(repo.run('verify', 'F001')[0], 0)
+        repo.commit('add app and symlink')
+        self.assertNotIn('files changed', repo.run('status')[1])
+        repo.write('src/app.txt', 'v2\n')
+        self.assertIn('files changed', repo.run('status')[1])
+        repo.write('src/app.txt', 'v1\n')
+        self.assertNotIn('files changed', repo.run('status')[1])
+        (repo.root / 'src/link').unlink()
+        (repo.root / 'src/link').symlink_to('other.txt')
+        self.assertIn('files changed', repo.run('status')[1])
+
 
 class DocsCheck(unittest.TestCase):
     def test_an_oversized_doc_fails_the_docs_check(self):

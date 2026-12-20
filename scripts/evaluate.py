@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Prove regression probes catch selected false-success mutations in disposable copies."""
+from concurrent.futures import ThreadPoolExecutor
 import shutil
 import subprocess
 import sys
@@ -24,26 +25,33 @@ MUTATIONS = [
 ]
 
 
+def run_mutation(item):
+    name, old, new, test = item
+    with tempfile.TemporaryDirectory(prefix='harness-mutation-') as directory:
+        copy = Path(directory)
+        for folder in ('assets', 'scripts', 'tests'):
+            shutil.copytree(ROOT / folder, copy / folder, ignore=shutil.ignore_patterns('__pycache__'))
+        runner = copy / 'assets/harness.py'
+        source = runner.read_text(encoding='utf-8')
+        if source.count(old) != 1:
+            raise SystemExit(f'{name}: mutation anchor is missing or ambiguous')
+        runner.write_text(source.replace(old, new), encoding='utf-8')
+        result = subprocess.run([sys.executable, '-m', 'unittest', test], cwd=copy / 'tests',
+                                capture_output=True, text=True)
+        # Import/syntax/tool errors do not count as a test catching a false success.
+        caught = result.returncode != 0 and 'FAIL:' in result.stderr and 'ERROR:' not in result.stderr
+        return name, caught, result.stdout + result.stderr
+
+
 def main():
     failed = []
-    for name, old, new, test in MUTATIONS:
-        with tempfile.TemporaryDirectory(prefix='harness-mutation-') as directory:
-            copy = Path(directory)
-            for folder in ('assets', 'scripts', 'tests'):
-                shutil.copytree(ROOT / folder, copy / folder, ignore=shutil.ignore_patterns('__pycache__'))
-            runner = copy / 'assets/harness.py'
-            source = runner.read_text()
-            if source.count(old) != 1:
-                raise SystemExit(f'{name}: mutation anchor is missing or ambiguous')
-            runner.write_text(source.replace(old, new))
-            result = subprocess.run([sys.executable, '-m', 'unittest', test], cwd=copy / 'tests',
-                                    capture_output=True, text=True)
-            # Import/syntax/tool errors do not count as a test catching a false success.
-            caught = result.returncode != 0 and 'FAIL:' in result.stderr and 'ERROR:' not in result.stderr
-            print(f'{name}: {"caught" if caught else "NOT CAUGHT"}', flush=True)
-            if not caught:
-                failed.append(name)
-                print(result.stdout + result.stderr)
+    with ThreadPoolExecutor(max_workers=len(MUTATIONS)) as pool:
+        results = list(pool.map(run_mutation, MUTATIONS))
+    for name, caught, output in results:
+        print(f'{name}: {"caught" if caught else "NOT CAUGHT"}', flush=True)
+        if not caught:
+            failed.append(name)
+            print(output)
     print(f'{len(MUTATIONS) - len(failed)}/{len(MUTATIONS)} mutations caught')
     return bool(failed)
 

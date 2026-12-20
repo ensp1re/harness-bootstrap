@@ -506,16 +506,16 @@ class ReviewFindings(unittest.TestCase):
         code, out = other.run('done', 'F001')
         self.assertEqual(code, 0, out)
         self.assertIn('this one is now at origin/main', out)
-        holder = "import fcntl, sys, time; f = open(sys.argv[1], 'a+'); fcntl.flock(f, fcntl.LOCK_EX); time.sleep(float(sys.argv[2]))"
+        holder = ("import fcntl, sys, time; f = open(sys.argv[1], 'a+'); fcntl.flock(f, fcntl.LOCK_EX); "
+                  "print('locked', flush=True); time.sleep(float(sys.argv[2]))")
         lock = repo.root / '.git/harness.lock'
-        busy = subprocess.Popen([PY, '-c', holder, str(lock), '1.5'])
-        import time
-        time.sleep(0.5)
+        busy = subprocess.Popen([PY, '-c', holder, str(lock), '0.25'], stdout=subprocess.PIPE, text=True)
+        self.assertEqual(busy.stdout.readline().strip(), 'locked')
         self.assertEqual(repo.run('add', 'Waited for the lock')[0], 0)
         busy.wait()
-        busy = subprocess.Popen([PY, '-c', holder, str(lock), '3'])
-        time.sleep(0.5)
-        repo.env = dict(repo.env, HARNESS_LOCK_SECONDS='0.2')
+        busy = subprocess.Popen([PY, '-c', holder, str(lock), '3'], stdout=subprocess.PIPE, text=True)
+        self.assertEqual(busy.stdout.readline().strip(), 'locked')
+        repo.env = dict(repo.env, HARNESS_LOCK_SECONDS='0.15')
         code, out = repo.run('add', 'Gave up on the lock')
         busy.kill()
         busy.wait()
