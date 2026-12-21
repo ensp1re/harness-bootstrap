@@ -154,7 +154,7 @@ class GeneratedProbe(unittest.TestCase):
         repo = RemoteRepo(self, [{'id': 'ok', 'argv': OK}], delivery={'mode': 'pr', 'autoMerge': False})
         repo.run('add', 'work', '--accept', 'works', '--check', 'ok')
         repo.run('start', 'F001'); repo.run('verify', 'F001'); repo.commit('work')
-        self.assertNotEqual(repo.run('done', 'F001', '--proof', '1=ok')[0], 0)
+        self.assertIn('waiting for the owner to merge', repo.run('done', 'F001', '--proof', '1=ok')[1])
         repo.run('note', 'F001', 'local note must survive')
         before = (repo.root / 'docs/tasks/F001.json').read_bytes()
         branch = repo.branch()
@@ -289,6 +289,21 @@ def second(repo, name, clone=False):
     else:
         repo.git('worktree', 'add', '-q', '--detach', str(other.root), 'main')
     return other
+
+
+class UsageReport(unittest.TestCase):
+    def test_usage_counts_failed_reviews_and_blocked_tasks(self):
+        repo = Repo(self, [{'id': 'ok', 'argv': OK, 'required': True}])
+        repo.run('add', 'Risky', '--review')
+        repo.run('start', 'F001')
+        repo.run('verify', 'F001')
+        repo.run('review', 'F001', '--fail', '--summary', 'app.py:1: wrong')
+        repo.run('note', 'F001', 'fixed after the review fail by the reviewer')
+        repo.run('block', 'F001', '--reason', 'no database')
+        result = subprocess.run([PY, str(SKILL / 'scripts/usage.py'), str(repo.root)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('1 tasks reviewed, 1 failed at least once, most rounds 1', result.stdout)
+        self.assertIn('blocked: F001 no database', result.stdout)
 
 
 class ReviewFindings(unittest.TestCase):

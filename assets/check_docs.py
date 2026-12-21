@@ -30,6 +30,7 @@ ASSUMPTION_ID = re.compile(r'\bA-\d+\b')
 ANSWERED_Q = re.compile(r'\b(?:answered|resolved)\b|\bDone\s*\(', re.I)
 NOT_ANSWERED_Q = re.compile(r'\b(?:not(?:\s+yet)?|un)\s*answered\b', re.I)
 SETTLED_A = re.compile(r'\|\s*(?:passed|checked|invalid|proven|disproven)\b', re.I)
+MANAGED = re.compile(r'<!--\s*(BEGIN|END):')  # a block another tool writes and restores, such as `next dev`
 BAD_PATH_CHARS = re.compile(r'[\s*?<>{}\[\]$~=():,\'";|&!…]|\.\.|://')
 
 
@@ -103,7 +104,7 @@ def check(root):
                           'prune prose that code, schemas or tests already enforce')
         check_slots = rel in FILLED or rel.startswith('docs/changes/')
         parent = path.parent
-        fenced = False
+        fenced = managed = False
         section = ''
         for number, line in enumerate(lines, 1):
             stripped = line.lstrip()
@@ -114,8 +115,11 @@ def check(root):
                 continue
             if stripped.startswith('#'):
                 section = stripped.lstrip('#').strip().lower()
+            marker = MANAGED.match(stripped)
+            if marker:
+                managed = marker[1] == 'BEGIN'
             visible = URL.sub('', line)
-            if len(visible) > limits['maxLineChars']:
+            if not managed and len(visible) > limits['maxLineChars']:
                 errors.append(f'{rel}:{number}: {len(visible)} chars, over {limits["maxLineChars"]}: '
                               'keep rules short (1-2 lines) instead of packing essays into one line or table row')
             if check_slots and '<' in line:

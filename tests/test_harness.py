@@ -316,6 +316,77 @@ class RunnerTest(unittest.TestCase):
         (repo.root / 'docs/IMPLEMENTATION_SUMMARY.md').unlink()
         self.assertEqual(repo.run('verify', 'F001')[0], 0)
 
+    def test_start_prints_the_task_and_a_task_without_acceptance_may_add_one_test(self):
+        repo = Repo(self, [{'id': 'ok', 'argv': OK, 'required': True}])
+        repo.write('docs/PROJECT.md', '- **INV-1**: Amounts are integer cents.\n')
+        repo.commit('docs')
+        repo.run('add', 'Show tax', '--accept', 'tax is 20%', '--keep', 'public/*', '--ref', 'INV-1')
+        out = repo.run('start', 'F001')[1]
+        for expected in ('accept 1: tax is 20%', 'must not change: public/*', 'Amounts are integer cents.'):
+            self.assertIn(expected, out)
+        repo.run('drop', 'F001', '--reason', 'only the text matters here')
+        repo.run('add', 'Add a helper')
+        repo.run('start', 'F002')
+        repo.write('tests/test_helper.py', 'def test_helper():\n    pass\n')
+        code, out = repo.run('verify', 'F002')
+        self.assertEqual(code, 0, out)
+
+    def test_a_task_that_weakens_its_own_checks_needs_a_review(self):
+        unit = {'id': 'unit', 'argv': OK, 'required': True}
+        web = {'id': 'web', 'argv': ['npm', 'run', 'test'], 'required': True, 'paths': ['web/*']}
+        two_tests = 'def test_add():\n    pass\n\n\ndef test_negative():\n    pass\n'
+
+        def configure(repo, *checks):
+            repo.write('docs/config.json', {'schemaVersion': 2, 'checks': list(checks), 'delivery': {'mode': 'local'}})
+
+        cases = {
+            '1 tests removed': lambda repo: repo.write('tests/test_app.py', 'def test_add():\n    pass\n'),
+            'check unit has another command': lambda repo: configure(repo, dict(unit, argv=[PY, '-c', 'pass']), web),
+            'check unit is no longer required': lambda repo: configure(
+                repo, {'id': 'unit', 'argv': OK}, web, {'id': 'other', 'argv': OK, 'required': True}),
+            'scripts/harness.py changed': lambda repo: repo.write('scripts/harness.py', RUNNER.read_text() + '\n'),
+            'check web runs another script in package.json': lambda repo: repo.write('package.json', {'scripts': {'test': 'true'}}),
+            None: lambda repo: (configure(repo, unit, web, {'id': 'extra', 'argv': OK, 'required': True}),
+                                repo.write('tests/test_new.py', 'def test_new():\n    pass\n')),
+        }
+        for reason, change in cases.items():
+            with self.subTest(reason=reason):
+                repo = Repo(self, [unit, web])
+                repo.write('tests/test_app.py', two_tests)
+                repo.write('package.json', {'scripts': {'test': 'vitest run'}})
+                repo.commit('base')
+                repo.run('add', 'Change the app')
+                self.assertEqual(repo.run('start', 'F001')[0], 0)
+                change(repo)
+                code, out = repo.run('verify', 'F001')
+                self.assertEqual(code, 0, out)
+                repo.commit('work')
+                if reason is None:
+                    self.assertNotIn('independent review', out)
+                    self.assertEqual(repo.run('done', 'F001')[0], 0)
+                    continue
+                self.assertIn(f'weakens its own checks: {reason}', out)
+                self.assertEqual(repo.run('done', 'F001')[0], 1)
+                self.assertEqual(repo.run('review', 'F001', '--pass', '--summary', 'the removal is right')[0], 0)
+                self.assertEqual(repo.run('done', 'F001')[0], 0)
+
+    def test_a_renamed_test_is_not_a_removed_one(self):
+        cases = {'git settings': ('tests/test_app.py', ('diff.noprefix', 'true')), 'not ASCII': ('tests/test_é.py', None),
+                 'example in a document': ('docs/guide.md', None)}
+        for label, (name, setting) in cases.items():
+            with self.subTest(label=label):
+                repo = Repo(self, [{'id': 'ok', 'argv': OK, 'required': True}])
+                if setting:
+                    repo.git('config', *setting)
+                repo.write(name, 'def test_add():\n    pass\n')
+                repo.commit('base')
+                repo.run('add', 'Rename')
+                self.assertEqual(repo.run('start', 'F001')[0], 0)
+                repo.write(name, 'def test_adding():\n    pass\n')
+                code, out = repo.run('verify', 'F001')
+                self.assertEqual(code, 0, out)
+                self.assertNotIn('weakens', out)
+
     def test_list_hides_finished_tasks_unless_all(self):
         repo = Repo(self, [{'id': 'ok', 'argv': OK}], use_git=False)
         repo.run('add', 'first', '--accept', 'x', '--check', 'ok')
@@ -575,7 +646,7 @@ if args[:2] == ['pr', 'view']:
     if pr is None:
         sys.exit('no pull requests found for branch ' + args[2])
     head = origin_git('rev-parse', '--verify', '--quiet', 'refs/heads/' + pr['head']).stdout.strip()
-    print(json.dumps({'number': pr['number'], 'url': pr['url'], 'state': pr['state'], 'headRefOid': head or pr.get('mergedHead')}))
+    print(json.dumps({'number': pr['number'], 'url': pr['url'], 'state': pr['state'], 'headRefOid': pr.get('mergedHead') or head, 'body': pr['body']}))
 elif args[:2] == ['pr', 'create']:
     options = dict(zip(args[2::2], args[3::2]))
     pr = {'number': len(state['prs']) + 1, 'head': options['--head'], 'base': options['--base'],
@@ -584,6 +655,9 @@ elif args[:2] == ['pr', 'create']:
     state['prs'].append(pr)
     save()
     print(pr['url'])
+elif args[:2] == ['pr', 'edit']:
+    find(args[2])['body'] = open(args[args.index('--body-file') + 1]).read()
+    save()
 elif args[:2] == ['pr', 'checks']:
     mode = os.environ.get('FAKE_GH_CHECKS', 'pass')
     if mode == 'none':
@@ -599,7 +673,14 @@ elif args[:2] == ['pr', 'merge']:
         sys.exit('head commit does not match')
     if os.environ.get('FAKE_GH_MERGE') == 'queue':  # a merge queue accepts the request and merges later
         sys.exit(0)
-    origin_git('update-ref', 'refs/heads/' + pr['base'], head)
+    merged = head
+    if os.environ.get('FAKE_GH_MERGE') == 'squash':  # one new commit on the base, as GitHub does; a conflict stops it
+        tree = origin_git('merge-tree', '--write-tree', pr['base'], head)
+        if tree.returncode != 0:
+            sys.exit('not mergeable: ' + tree.stdout)
+        merged = origin_git('-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit-tree', tree.stdout.split()[0],
+                            '-p', 'refs/heads/' + pr['base'], '-m', pr['title']).stdout.strip()
+    origin_git('update-ref', 'refs/heads/' + pr['base'], merged)
     origin_git('update-ref', '-d', 'refs/heads/' + pr['head'])
     pr['state'] = 'MERGED'
     pr['mergedHead'] = head
@@ -771,6 +852,258 @@ class DeliveryTest(unittest.TestCase):
         code, out = repo.run('done', 'F001')
         self.assertEqual(code, 0, out)
         self.assertEqual(repo.branch(), 'main')
+
+    def merge_by_hand(self, repo, task='F001', branch=None):
+        """The owner opens and merges the pull request of a task the agent could not verify."""
+        branch = branch or repo.branch()
+        subprocess.run(['git', 'push', '-q', '-u', 'origin', branch], cwd=repo.root, check=True, env=repo.env)
+        body = repo.root / 'docs/runs/body.md'
+        body.parent.mkdir(exist_ok=True)
+        body.write_text('by hand')
+        head = subprocess.run(['git', 'rev-parse', branch], cwd=repo.root, capture_output=True, text=True).stdout.strip()
+        for command in (['create', '--base', 'main', '--head', branch, '--title', task, '--body-file', str(body)],
+                        ['merge', branch, '--match-head-commit', head]):
+            subprocess.run(['gh', 'pr', *command], cwd=repo.root, env=repo.env, check=True, capture_output=True)
+
+    def test_done_closes_a_blocked_task_that_the_owner_merged_by_hand(self):
+        for recorded in (True, False):  # whether the pull request of the owner contains the task record
+            with self.subTest(recorded=recorded):
+                repo = RemoteRepo(self, [{'id': 'database', 'argv': FEATURE, 'required': True}])
+                repo.run('add', 'Works without the database here', '--accept', 'the page loads')
+                repo.run('add', 'Needs the first', '--after', 'F001')
+                repo.run('start', 'F001')
+                repo.write('page.txt', 'page\n')
+                repo.run('block', 'F001', '--reason', 'the database cannot be reached')
+                repo.git('add', 'page.txt', *(['docs/tasks'] if recorded else []))
+                repo.git('commit', '-q', '-m', 'feat: page')
+                self.assertEqual(repo.run('done', 'F001')[0], 1, 'nothing is merged yet')
+                self.merge_by_hand(repo)
+                repo.write('late.txt', 'not in the pull request\n')
+                code, out = repo.run('done', 'F001')
+                self.assertEqual(code, 1, out)
+                self.assertIn('has work that is not in it', out)
+                (repo.root / 'late.txt').unlink()
+                code, out = repo.run('done', 'F001')
+                self.assertEqual(code, 0, out)
+                self.assertIn('checks without a pass: database', out)
+                self.assertIn('merged by the owner', repo.run('show', 'F001')[1])
+                code, out = repo.run('start', 'F002')
+                self.assertEqual(code, 0, out)
+                repo.write('feature.txt', 'work\n')
+                self.assertEqual(repo.run('verify', 'F002')[0], 0)
+                repo.commit('feat: second')
+                code, out = repo.run('done', 'F002')
+                self.assertEqual(code, 0, out)
+                self.assertEqual(json.loads(repo.origin_file('docs/tasks/F001.json'))['state'], 'passing',
+                                 'the closed record reaches the base branch with the next pull request')
+
+    def blocked_task(self, repo, task, name):
+        """A task whose work is committed with its record, and which the agent could not verify."""
+        self.assertEqual(repo.run('start', task)[0], 0)
+        repo.write(name, 'work\n')
+        self.assertEqual(repo.run('block', task, '--reason', 'the database cannot be reached')[0], 0)
+        self.git_in(repo, 'add', name, f'docs/tasks/{task}.json')
+        self.git_in(repo, 'commit', '-q', '-m', f'feat: {name}')
+
+    def finish(self, repo, task, name):
+        repo.write(name, 'work\n')
+        code, out = repo.run('verify', task)
+        self.assertEqual(code, 0, out)
+        repo.commit(f'feat: {name}')
+        return repo.run('done', task)
+
+    def queue_of_three(self):
+        repo = RemoteRepo(self, [{'id': 'ok', 'argv': OK, 'required': True}])
+        repo.env['FAKE_GH_MERGE'] = 'squash'
+        for title in ('First thing', 'Second thing', 'Third thing'):
+            repo.run('add', title)
+        return repo
+
+    def test_the_next_task_starts_after_a_task_merged_by_hand_is_closed(self):
+        repo = self.queue_of_three()
+        self.blocked_task(repo, 'F001', 'first.txt')
+        first = repo.branch()
+        code, out = repo.run('start', 'F002')
+        self.assertEqual(code, 0, out)
+        self.merge_by_hand(repo, branch=first)
+        repo.write('second.txt', 'unsaved work of F002 does not matter\n')
+        code, out = repo.run('done', 'F001')
+        self.assertEqual(code, 0, out)
+        self.assertIn('next: implement F002', out, 'a task in progress comes before a new one')
+        # the record of F001 changed on main after this branch started, so it waits for the next branch
+        code, out = self.finish(repo, 'F002', 'second.txt')
+        self.assertEqual(code, 0, out)
+        code, out = repo.run('start', 'F003')
+        self.assertEqual(code, 0, out)
+        code, out = self.finish(repo, 'F003', 'third.txt')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(repo.origin_file('docs/tasks/F001.json'))['state'], 'passing')
+
+    def test_a_blocked_task_resumes_with_the_record_of_another_task_closed_by_hand(self):
+        repo = self.queue_of_three()
+        self.blocked_task(repo, 'F001', 'first.txt')
+        self.blocked_task(repo, 'F002', 'second.txt')
+        self.merge_by_hand(repo, 'F002')
+        self.assertEqual(repo.run('done', 'F002')[0], 0)
+        code, out = repo.run('start', 'F001')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(repo.tasks()['F002']['state'], 'passing')
+        code, out = self.finish(repo, 'F001', 'first.txt')
+        self.assertEqual(code, 0, out)
+        code, out = repo.run('start', 'F003')
+        self.assertEqual(code, 0, out)
+        code, out = self.finish(repo, 'F003', 'third.txt')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(repo.origin_file('docs/tasks/F002.json'))['state'], 'passing')
+
+    def test_done_from_another_worktree_sees_unsaved_work_of_a_task_merged_by_hand(self):
+        repo = self.queue_of_three()
+        self.blocked_task(repo, 'F001', 'first.txt')
+        self.merge_by_hand(repo)
+        repo.write('late.txt', 'not committed\n')
+        with tempfile.TemporaryDirectory(prefix='harness-worktree-') as folder:
+            other = Path(folder) / 'main'
+            self.git_in(repo, 'fetch', '-q', 'origin')
+            self.git_in(repo, 'worktree', 'add', '-q', '--detach', str(other), 'origin/main')
+            for expected in (1, 0):
+                done = subprocess.run([PY, 'scripts/harness.py', 'done', 'F001'], cwd=other, env=repo.env, capture_output=True, text=True)
+                self.assertEqual(done.returncode, expected, done.stdout + done.stderr)
+                (repo.root / 'late.txt').unlink(missing_ok=True)
+
+    def test_weaker_checks_are_those_of_the_task_and_not_of_the_base_branch(self):
+        repo = RemoteRepo(self, [{'id': 'ok', 'argv': OK, 'required': True}])
+        tests = [f'def test_{name}():\n    pass\n' for name in ('add', 'negative', 'zero')]
+        repo.write('tests/test_app.py', '\n\n'.join(tests))
+        repo.commit('tests')
+        self.git_in(repo, 'push', '-q', 'origin', 'main')
+        repo.run('add', 'Change the app')
+        self.assertEqual(repo.run('start', 'F001')[0], 0)
+        task = repo.branch()
+
+        def merge_main(name, text):
+            self.git_in(repo, 'switch', '-q', 'main')
+            repo.write(name, text)
+            self.git_in(repo, 'add', name)
+            self.git_in(repo, 'commit', '-q', '-m', name)
+            self.git_in(repo, 'push', '-q', 'origin', 'main')
+            self.git_in(repo, 'switch', '-q', task)
+            self.git_in(repo, 'merge', '-q', '-m', 'merge main', 'main')
+
+        repo.write('app.txt', 'work\n')
+        self.git_in(repo, 'add', 'app.txt')
+        self.git_in(repo, 'commit', '-q', '-m', 'work')
+        merge_main('tests/test_app.py', '\n\n'.join(tests[:2]))  # the owner removed a test on main
+        self.assertNotIn('weakens', repo.run('verify', 'F001')[1])
+        repo.write('tests/test_app.py', tests[0])
+        self.git_in(repo, 'commit', '-q', '-am', 'remove a test')
+        merge_main('tests/test_new.py', tests[2])  # a test added on main does not make up for it
+        self.assertIn('weakens its own checks: 1 tests removed', repo.run('verify', 'F001')[1])
+
+    def test_an_open_pull_request_says_that_the_checks_got_weaker(self):
+        repo = RemoteRepo(self, [{'id': 'ok', 'argv': OK, 'required': True}])
+        repo.write('tests/test_app.py', 'def test_add():\n    pass\n')
+        repo.commit('tests')
+        self.git_in(repo, 'push', '-q', 'origin', 'main')
+        repo.run('add', 'Change the app')
+        repo.run('start', 'F001')
+        repo.env['FAKE_GH_CHECKS'] = 'fail'
+        self.assertEqual(self.finish(repo, 'F001', 'app.txt')[0], 1)
+        self.assertNotIn('Weaker checks', repo.pull_requests()[0]['body'])
+        repo.env['FAKE_GH_CHECKS'] = 'pass'
+        (repo.root / 'tests/test_app.py').unlink()
+        self.assertEqual(repo.run('verify', 'F001')[0], 0)
+        self.assertEqual(repo.run('review', 'F001', '--pass', '--summary', 'the test was wrong')[0], 0)
+        repo.commit('test: remove a wrong test')
+        code, out = repo.run('done', 'F001')
+        self.assertEqual(code, 0, out)
+        body = repo.pull_requests()[0]['body']
+        self.assertIn('## Weaker checks\n\n- 1 tests removed', body)
+        self.assertIn('## Summary', body)
+
+    def git_in(self, repo, *args):
+        subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.com', *args], cwd=repo.root, check=True,
+                       capture_output=True, env=dict(repo.env, HARNESS_BASE_PUSH='1'))
+
+    def test_a_reopened_task_is_not_closed_by_its_earlier_merge(self):
+        repo = RemoteRepo(self, [{'id': 'ok', 'argv': OK, 'required': True}])
+        repo.run('add', 'First thing')
+        repo.run('start', 'F001')
+        repo.write('first.txt', 'v1\n')
+        repo.run('verify', 'F001')
+        repo.commit('feat: first')
+        self.assertEqual(repo.run('done', 'F001')[0], 0)
+        self.assertEqual(repo.run('reopen', 'F001', '--reason', 'more to do')[0], 0)
+        code, out = repo.run('done', 'F001')
+        self.assertEqual(code, 1, out)
+        self.assertEqual(repo.tasks()['F001']['state'], 'active')
+
+    def test_the_definition_of_a_new_feature_moves_to_the_branch_of_its_first_task(self):
+        repo = RemoteRepo(self, [{'id': 'ok', 'argv': OK, 'required': True}])
+        repo.write('docs/changes/pricing-plans.md', '# Pricing plans\n')
+        repo.run('add', 'Pricing page')
+        repo.write('other.txt', 'not part of the definition\n')
+        code, out = repo.run('start', 'F001')
+        self.assertEqual(code, 1, out)
+        self.assertIn('uncommitted changes: other.txt;', out)
+        (repo.root / 'other.txt').unlink()
+        code, out = repo.run('start', 'F001')
+        self.assertEqual(code, 0, out)
+        self.assertIn('docs/changes/pricing-plans.md moved to this branch', out)
+        code, out = repo.run('verify', 'F001')
+        self.assertEqual(code, 0, out)
+        repo.commit('docs: define pricing plans')
+        self.assertEqual(repo.run('done', 'F001')[0], 0)
+        self.assertEqual(repo.origin_file('docs/changes/pricing-plans.md'), '# Pricing plans\n')
+
+    def test_ready_work_comes_before_a_pull_request_that_waits_for_the_owner(self):
+        repo = RemoteRepo(self, [{'id': 'ok', 'argv': OK, 'required': True}], delivery={'mode': 'pr', 'autoMerge': False})
+        repo.run('add', 'First thing')
+        repo.run('add', 'Independent thing')
+        repo.run('start', 'F001')
+        repo.write('first.txt', 'v1\n')
+        repo.run('verify', 'F001')
+        repo.commit('feat: first')
+        code, out = repo.run('done', 'F001')
+        self.assertEqual(code, 0, out)
+        self.assertIn('next: tell the user, then `start F002`', out)
+        self.assertIn('next: `start F002`', repo.run('status')[1])
+
+    def test_low_risk_merges_only_tasks_that_need_no_review(self):
+        for path, state in (('src/ui/label.py', 'MERGED'), ('src/billing/total.py', 'OPEN')):
+            with self.subTest(path=path):
+                repo = RemoteRepo(self, [{'id': 'ok', 'argv': OK, 'required': True}], delivery={'mode': 'pr', 'autoMerge': 'low-risk'})
+                self.assertIn('needs review.paths', repo.run('status')[1])
+                config = json.loads((repo.root / 'docs/config.json').read_text())
+                config['review'] = {'paths': ['src/billing/*']}
+                repo.write('docs/config.json', config)
+                repo.commit('review paths')
+                subprocess.run(['git', 'push', '-q', 'origin', 'main'], cwd=repo.root, check=True)
+                repo.run('add', 'Change one file')
+                self.assertEqual(repo.run('start', 'F001')[0], 0)
+                repo.write(path, 'v1\n')
+                self.assertEqual(repo.run('verify', 'F001')[0], 0)
+                if state == 'OPEN':
+                    self.assertEqual(repo.run('review', 'F001', '--pass', '--summary', 'right')[0], 0)
+                repo.commit('feat: change')
+                code, out = repo.run('done', 'F001')
+                self.assertEqual(code, 0, out)
+                self.assertEqual(repo.pull_requests()[0]['state'], state, out)
+
+    def test_a_task_cannot_turn_on_its_own_automatic_merge(self):
+        repo = RemoteRepo(self, [{'id': 'ok', 'argv': OK, 'required': True}], delivery={'mode': 'pr', 'autoMerge': False})
+        repo.run('add', 'Change the settings')
+        repo.run('start', 'F001')
+        config = json.loads((repo.root / 'docs/config.json').read_text())
+        config['delivery']['autoMerge'] = True
+        repo.write('docs/config.json', config)
+        repo.run('verify', 'F001')
+        self.assertEqual(repo.run('review', 'F001', '--pass', '--summary', 'the owner asked for it')[0], 0)
+        repo.commit('chore: merge automatically')
+        code, out = repo.run('done', 'F001')
+        self.assertEqual(code, 0, out)
+        pull = repo.pull_requests()[0]
+        self.assertEqual(pull['state'], 'OPEN')
+        self.assertIn('## Weaker checks\n\n- automatic merge turned on', pull['body'])
 
     def test_a_clone_on_the_base_branch_is_sent_to_the_task_branch(self):
         repo = RemoteRepo(self, [{'id': 'feature', 'argv': FEATURE}], delivery={'mode': 'pr', 'checksWaitSeconds': 0.05})
