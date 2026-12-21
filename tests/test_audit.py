@@ -129,6 +129,18 @@ class DocsCheck(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('prune prose', result.stdout)
 
+    def test_a_long_line_in_a_block_another_tool_writes_is_allowed(self):
+        import subprocess
+        repo = Repo(self, [])
+        bootstrap('install', repo.root)
+        check = [PY, str(repo.root / 'scripts/check-docs.py')]
+        long = 'word ' * 60 + '\n'
+        rules = (repo.root / 'AGENTS.md').read_text()
+        repo.write('AGENTS.md', f'<!-- BEGIN:nextjs-agent-rules -->\n{long}<!-- END:nextjs-agent-rules -->\n{rules}')
+        self.assertEqual(subprocess.run(check, capture_output=True).returncode, 0)
+        repo.write('AGENTS.md', f'<!-- BEGIN:nextjs-agent-rules -->\n<!-- END:nextjs-agent-rules -->\n{long}{rules}')
+        self.assertIn('AGENTS.md:3: ', subprocess.run(check, capture_output=True, text=True).stdout)
+
     def test_docs_check_catches_long_lines_total_bloat_stale_rows_and_dead_paths(self):
         import subprocess
         repo = Repo(self, [])
@@ -224,7 +236,7 @@ class DeliveryAudit(unittest.TestCase):
         repo.write('docs/config.json', config)
         repo.run('verify', 'F001')
         repo.commit('authorization')
-        self.assertNotEqual(repo.run('done', 'F001', '--proof', '1=ok')[0], 0)
+        self.assertIn('waiting for the owner to merge', repo.run('done', 'F001', '--proof', '1=ok')[1])
         self.assertEqual(repo.pull_requests()[0]['state'], 'OPEN')
 
 

@@ -16,7 +16,7 @@ python3 assets/harness.py check
 
 `python3 scripts/measure.py [--runner PATH] [--flag-review]` counts what four scripted tasks cost under a runner: commands, refusals, check runs and reviews. Run it on the previous runner and on the changed one; a change that adds a gate must show what the gate costs.
 
-Deterministic probes in `tests/test_generated.py` install a standalone fixture, execute its registry, verify proof/review, preserve legacy evidence and test repeated reconciliation. `scripts/evaluate.py` injects six false-success bugs into disposable copies and requires assertion failures from the matching probes. Fixtures use `TMPDIR` when supplied.
+Deterministic probes in `tests/test_generated.py` install a standalone fixture, execute its registry, verify proof/review, preserve legacy evidence and test repeated reconciliation. `scripts/evaluate.py` injects seven false-success bugs into disposable copies and requires assertion failures from the matching probes. Fixtures use `TMPDIR` when supplied.
 
 ## 2. Agent scenarios (substantial changes)
 
@@ -52,7 +52,11 @@ One run per scenario is a single observation. Report it as such and do not avera
 
 Text installed into projects (the AGENTS.md block, templates) stays only when an ablation shows it helps. Run the same tasks on fixture branches that differ only in that text, 3 fresh runs each, with `claude -p --setting-sources project --strict-mcp-config` so the runner's own user instructions do not leak in. Score each run with hidden stress tests and a blinded judge on a different model. Write the keep rule before the first run: keep the text only if its median beats the version without it by at least 2 points of 20 and its hidden-test pass rate is not lower. Prefer a check in `verify` or the docs check to new text.
 
-## 3. Context cost without a model
+## 3. Real projects
+
+`python3 scripts/usage.py PROJECT [PROJECT ...]` reads the task records of installed projects and reports failed reviews, blocked tasks, check time and refused commands. It changes nothing. Run it before you choose what to improve.
+
+## 4. Context cost without a model
 
 For each path (start a project, resume, implement a task, investigate a failure, change scope), list the files and command outputs an agent must read, and measure them in bytes. Token counts are estimated as bytes/4 and labeled as estimates.
 

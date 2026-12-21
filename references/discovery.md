@@ -1,6 +1,6 @@
 # Discovery: from an idea to a lean definition
 
-Read this when the product is not defined yet: an empty repository, a request that is only an idea, or a change that breaks an earlier invariant. The output is a short `docs/PROJECT.md` (≤ 150 lines / 8 KB) and, only for a large multi-task feature, an ephemeral `docs/changes/<slug>.md` (≤ 80 lines, deleted once its tasks merge). Do **not** create `docs/RESEARCH.md`: report alternatives and background findings to the user in chat, and check into `docs/PROJECT.md` only hard external constraints (`EXT-`) an agent would otherwise get wrong.
+Read this when the product is not defined yet: an empty repository, a request that is only an idea, or a change that breaks an earlier invariant. The output is a short `docs/PROJECT.md` (≤ 150 lines / 8 KB) and, only for a large multi-task feature, an ephemeral `docs/changes/<slug>.md` (≤ 80 lines, deleted in the last task). Do **not** create `docs/RESEARCH.md`: report alternatives and background findings to the user in chat, and check into `docs/PROJECT.md` only hard external constraints (`EXT-`) an agent would otherwise get wrong.
 
 ## 1. Choose the tier
 
@@ -36,7 +36,7 @@ If there is no answer, or you run unattended: a non-blocking question stays as a
 ## 5. Turn findings into tasks and invariants
 
 - **`docs/PROJECT.md`:** 2–3 sentence summary, short `In`/`Out` scope, concise `INV-` invariants (1–2 lines each), any hard `EXT-` constraints, and only unresolved `Q-` blockers. No Given/When/Then tables, no glossary tables, no historical assumptions log.
-- **`docs/changes/<slug>.md` (optional):** Only when a feature spans 3+ tasks or changes several boundaries. List `Added` / `Modified` / `Removed` and `Non-goals` in ≤ 80 lines, then delete the file once its tasks merge.
+- **`docs/changes/<slug>.md` (optional):** Only when a feature spans 3+ tasks or changes several boundaries. List `Added` / `Modified` / `Removed` and `Non-goals` in ≤ 80 lines, then delete the file in the last task.
 - **Tasks (`docs/tasks/`):** Each task holds its own 1–5 concrete acceptance lines (`--accept`) and `--ref` to any `INV-`/`EXT-`/`Q-` IDs it relies on. Once implemented, automated tests become the permanent specification.
 - **Stack:** Keep an existing stack. For a new project pick the most common, well-supported stack that meets the constraints, and write it in `AGENTS.md`.
 
@@ -46,5 +46,5 @@ When a user changes scope or an `EXT-` constraint breaks (or is older than 6 mon
 
 ## 7. New features and mid-task questions
 
-- **Large or unclear new feature** (Feature mode): run sections 1–5 for that feature only (choose the tier from the feature's own risk). Put temporary details in `docs/changes/<slug>.md`, queue tasks, and delete the change file when they merge.
+- **Large or unclear new feature** (Feature mode): run sections 1–5 for that feature only (choose the tier from the feature's own risk). Put temporary details in `docs/changes/<slug>.md`, queue tasks, and let the last task delete the change file.
 - **Mid-task question:** one short round (at most 3 searches) is fine without leaving the task. A larger unknown or user-only decision becomes a `Q-` bullet or blocks the task.

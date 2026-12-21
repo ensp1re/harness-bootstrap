@@ -28,6 +28,7 @@ from pathlib import Path
 TASKS = 'docs/tasks'  # one JSON file per task, so two branches never edit the same file
 LEGACY_TASKS = 'docs/tasks.json'  # the single queue file of earlier versions: read as it is, replaced at the next write
 CONFIG = 'docs/config.json'
+CHANGES = 'docs/changes/'
 RUNS = 'docs/runs'
 WRAPUP = RUNS + '/wrapup.json'
 LOCK = 'docs/.harness.lock'
@@ -35,6 +36,7 @@ STATES = ('not_started', 'active', 'blocked', 'verified', 'passing', 'dropped')
 TYPES = ('feat', 'fix', 'refactor', 'perf', 'docs', 'test', 'build', 'ci', 'chore')
 SKIP_DIRS = {'.git', 'node_modules', '__pycache__', '.venv', 'venv', '.next', 'dist', 'build', 'target', 'coverage'}
 TAIL_LINES = 30
+LOW_RISK = 'low-risk'  # delivery.autoMerge: merge only the tasks that need no review
 TASK_ID = re.compile(r'F\d{3,}')
 RECORD = re.compile(rf'{TASKS}/F\d{{3,}}\.json')
 EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'  # git's empty tree, the base for repos without commits
@@ -91,10 +93,12 @@ def changed_since(root, base):
 
 def _parse_diff(root, base='HEAD', untracked=None):
     """Single-pass scan of git diff + untracked files: returns (added, removed_tests, new_tracked_flag, untracked_names) or None."""
-    diff = git(root, 'diff', base, '--unified=0', '--no-color', '--no-ext-diff')
+    # fixed prefixes and plain names, whatever the git settings of the user are
+    diff = git(root, '-c', 'core.quotePath=false', 'diff', base, '--unified=0', '--no-color', '--no-ext-diff',
+               '--src-prefix=a/', '--dst-prefix=b/')
     if diff is None and git(root, 'rev-parse', '--is-inside-work-tree') is None:
         return None
-    found, path, line_number, removed_tests, has_new_tracked = [], None, 0, 0, False
+    found, path, old_path, line_number, removed_tests, has_new_tracked = [], None, '', 0, 0, False
     for line in (diff or '').splitlines():
         if line.startswith('+++ '):
             path = line[6:] if line.startswith('+++ b/') else None
@@ -104,8 +108,10 @@ def _parse_diff(root, base='HEAD', untracked=None):
         elif line.startswith('+') and path:
             found.append((path, line_number, line[1:]))
             line_number += 1
+        elif line.startswith('--- '):
+            old_path = line[6:].rstrip('\t')
         elif line.startswith('-') and not line.startswith('---'):
-            if NEW_TEST.search(line[1:]):
+            if NEW_TEST.search(line[1:]) and not old_path.endswith(PROSE):
                 removed_tests += 1
         elif line.startswith('new file mode '):
             has_new_tracked = True
@@ -187,7 +193,7 @@ def task_scan(root, task, untracked=None):
     problems = careless_lines(root, code, filtered=True)
     # net count, so a test moved to another file is not a new one
     tests = sum(1 for _, _, text in code if NEW_TEST.search(text)) - removed_tests
-    limit = None if task.get('type') == 'test' else 1 if task.get('type') == 'fix' else len(task.get('acceptance') or [])
+    limit = None if task.get('type') == 'test' else 1 if task.get('type') == 'fix' else max(1, len(task.get('acceptance') or []))
     if limit is not None and tests > limit:
         problems.append(f'{tests} new tests, and this task allows {limit}: '
                         + ('a bug gets one regression test' if task.get('type') == 'fix' else 'one per acceptance line')
@@ -197,7 +203,8 @@ def task_scan(root, task, untracked=None):
         added_tracked = git(root, 'diff', '--name-only', '--diff-filter=A', '-z', base) or ''
         new_names.update(name for name in added_tracked.split('\0') if name)
     problems += [f'{name}: new notes or plan document; put notes in `note {task["id"]}` and the reason for a change in its commit message'
-                 for name in sorted(new_names) if name.endswith(PROSE) and NOTES_DOC.search(Path(name).name)]
+                 for name in sorted(new_names) if name.endswith(PROSE) and NOTES_DOC.search(Path(name).name)
+                 and not name.startswith(CHANGES)]
     return problems
 
 
@@ -402,12 +409,15 @@ def validate_config(root, config):
     settings = config.get('delivery', {})
     if not isinstance(settings, dict) or settings.get('mode', 'pr') not in ('pr', 'local'):
         raise Refused(f'{CONFIG}: delivery mode must be pr or local', 2)
-    for key in ('autoMerge', 'autoPublish'):
-        if key in settings and not isinstance(settings[key], bool):
-            raise Refused(f'{CONFIG}: {key} must be boolean', 2)
+    if not isinstance(settings.get('autoPublish', False), bool):
+        raise Refused(f'{CONFIG}: autoPublish must be boolean', 2)
+    if not isinstance(settings.get('autoMerge', False), bool) and settings['autoMerge'] != LOW_RISK:
+        raise Refused(f'{CONFIG}: autoMerge must be true, false or "{LOW_RISK}"', 2)
     review = config.get('review', {})
     if not isinstance(review, dict) or not is_globs(review.get('paths', [])):
         raise Refused(f'{CONFIG}: review.paths must be a list of file globs', 2)
+    if settings.get('autoMerge') == LOW_RISK and not review.get('paths'):
+        raise Refused(f'{CONFIG}: autoMerge "{LOW_RISK}" needs review.paths, which say what is not low risk', 2)
     wait = settings.get('checksWaitSeconds', 90)
     if isinstance(wait, bool) or not isinstance(wait, (int, float)) or not math.isfinite(wait) or wait < 0:
         raise Refused(f'{CONFIG}: checksWaitSeconds must be non-negative and finite', 2)
@@ -588,6 +598,7 @@ class State:
         self._hash_algo = 'sha1'
         self._untracked = None
         self._changed = {}
+        self._weakened = {}
         self._branch = None
         self._branches_elsewhere = None
         self._base_states = {}
@@ -722,7 +733,7 @@ class State:
         self._base_states, self._elsewhere, self._branches_elsewhere = {}, None, None
 
     def forget_files(self):
-        self._files_hash, self._file_digests, self._untracked, self._changed = None, None, None, {}
+        self._files_hash, self._file_digests, self._untracked, self._changed, self._weakened = None, None, None, {}, {}
 
     def file_digest(self, name):
         return blob_digest(self.root / name, algo=self._hash_algo)
@@ -1028,6 +1039,9 @@ def evidence_line(task):
     status, when = evidence.get('status'), evidence.get('at', '?')
     if not status:
         return 'no verify yet'
+    if status == 'merged':
+        return f'merged by the owner at {when}' + (
+            f'; checks without a pass: {", ".join(evidence["notPassed"])}' if evidence.get('notPassed') else '')
     if status == 'running':
         return f'verify running since {when}' if pid_alive(evidence.get('pid')) else f'verify interrupted at {when}'
     failed = [check for check in evidence.get('checks') or [] if check.get('outcome', 'passed') != 'passed']
@@ -1059,7 +1073,8 @@ def delivery(state):
             base = 'main'
     has_origin = (git(root, 'remote', 'get-url', 'origin') is not None) if wanted == 'pr' else False
     state._delivery = {'mode': wanted, 'wanted': wanted, 'hasOrigin': has_origin, 'base': base,
-            'autoMerge': config.get('autoMerge') is True, 'autoPublish': config.get('autoPublish') is True,
+            'autoMerge': config.get('autoMerge') if config.get('autoMerge') in (True, LOW_RISK) else False,
+            'autoPublish': config.get('autoPublish') is True,
             'merge': config.get('merge') if config.get('merge') in ('squash', 'merge', 'rebase') else 'squash',
             # one `done` call waits this long, below the 2-minute command limit common in agent tools
             'wait': float(config.get('checksWaitSeconds', 90)),
@@ -1072,6 +1087,11 @@ def same_task(theirs, ours):
     """Two records of one task, not two tasks that got the same number in two clones. Records written before
     tasks carried a `uid` have none on either side; for those the number alone decides, as it did then."""
     return bool(theirs) and theirs.get('uid') == ours.get('uid')
+
+
+def closed_by_owner(task):
+    """The owner merged its pull request by hand, and `done` recorded that."""
+    return (task.get('delivery') or {}).get('mode') == 'merged'
 
 
 def unmerged(state, task):
@@ -1177,6 +1197,15 @@ def worktree_branches(root, here=None):
             if line.startswith('branch refs/heads/')} - {current}
 
 
+def worktree_of(root, branch):
+    """This folder in the worktree that has the branch checked out, or None."""
+    for entry in (git(root, 'worktree', 'list', '--porcelain') or '').split('\n\n'):
+        lines = entry.splitlines()
+        if f'branch refs/heads/{branch}' in lines:
+            return Path(lines[0][len('worktree '):]) / (git(root, 'rev-parse', '--show-prefix') or '').strip()
+    return None
+
+
 def next_id(state):
     """One above every number in use: tasks here, on origin's base branch, in docs/archive, and in task branch names."""
     used = [number(task) for task in state.tasks if number(task) < 10 ** 9]
@@ -1230,6 +1259,10 @@ def reconcile_queue(state, target, current_task):
             if git(state.root, 'status', '--porcelain', '--', f'{TASKS}/{ident}.json'):
                 raise Refused(f'{ident} has an uncommitted record: commit it on its branch before starting another task')
             value = remote_tasks.get(ident)
+        elif ours is not None and closed_by_owner(ours) \
+                and same_task(remote_tasks.get(ident), ours):
+            # closed here after the owner merged it: the base branch has the earlier record, or one closed elsewhere
+            value = remote_tasks[ident] if remote_tasks[ident].get('state') == 'passing' else ours
         else:
             value = choose(base_tasks.get(ident), ours, remote_tasks.get(ident), ident)
         if value is not None:
@@ -1245,11 +1278,15 @@ def reconcile_queue(state, target, current_task):
 def prepare_branch(state, task, settings, fresh):
     """Put the working tree on the task's branch, cut from origin's base."""
     root, base = state.root, settings['base']
-    dirty = uncommitted(root)
+    dirty = uncommitted(root) or []
+    # The definition of a new feature is written before its first task has a branch: it goes along to that branch.
+    defined = [] if task.get('branch') or TASK_BRANCH.fullmatch(state.branch()) else \
+        [name for name in dirty if name == 'docs/PROJECT.md' or name.startswith(CHANGES)]
+    dirty = [name for name in dirty if name not in defined]
     if dirty:
         raise Refused(f'uncommitted changes: {", ".join(dirty[:5])}; commit them on their own task branch, stash, '
                       f'or discard them before switching to {task["id"]}')
-    notes = []
+    notes = [f'note: {", ".join(defined)} moved to this branch; commit with the task'] if defined else []
     remote = (git(root, 'rev-parse', '--verify', '--quiet', f'refs/remotes/origin/{base}') or '').strip()
     if not remote:
         raise Refused(f'origin has no {base} branch yet: commit the harness on {base} and push it once with '
@@ -1296,16 +1333,17 @@ def prepare_branch(state, task, settings, fresh):
     if unpushed not in ('', '0'):
         notes.append(f'note: local {base} has {unpushed} commits that are not on origin; they are not part of this branch')
     if state.branch() != name:
-        hidden = carried = []
+        # A record that is untracked here and tracked there would stop the switch; the copy in memory is newer.
+        there = (git(root, 'ls-tree', '-r', '--name-only', target, '--', TASKS) or '').splitlines()
+        hidden = [found for found in (git(root, 'ls-files', '--others', '--exclude-standard', '--', TASKS) or '').splitlines()
+                  if found in there]
+        carried = hidden
         if resuming:
-            # A record that is untracked here and tracked there would stop the switch; the copy in memory is newer.
-            there = (git(root, 'ls-tree', '-r', '--name-only', target, '--', TASKS) or '').splitlines()
-            hidden = [found for found in (git(root, 'ls-files', '--others', '--exclude-standard', '--', TASKS) or '').splitlines()
-                      if found in there]
             # Records git tracks and this working tree edited follow in memory, when the branch has them too.
             edited = [line[3:] for line in (git(root, 'status', '--porcelain', '--untracked-files=no', '--', TASKS)
                                             or '').splitlines() if not line.endswith(f'/{task["id"]}.json')]
-            lost = [found for found in edited if found not in there]
+            closed = {f'{TASKS}/{other["id"]}.json' for other in state.tasks if closed_by_owner(other)}
+            lost = [found for found in edited if found not in there and found not in closed]
             if lost:
                 raise Refused(f'{lost[0]} has uncommitted edits and {name} has no such record: commit them on the '
                               'branch of that task first')
@@ -1359,13 +1397,15 @@ def next_step(state, found):
             return f'`verify {task["id"]}` again ({reason})'
         return after_verify(state, task)
     waiting = [task for task in state.with_state('passing') if unmerged(state, task)]
-    if waiting:
-        return f'`done {waiting[0]["id"]}` to check its pull request and merge status'
     ready = state.ready()
+    settings = delivery(state)
+    if waiting and (not ready or any(may_merge(state, task, settings) for task in waiting)):
+        return f'`done {waiting[0]["id"]}` to check its pull request and merge status'
     if ready:
         return f'`start {ready[0]["id"]}`'
     if state.with_state('blocked'):
-        return 'every remaining task is blocked or waiting; resolve a blocker or add work'
+        return 'every remaining task is blocked or waiting; resolve a blocker or add work. `done ID` closes a task whose ' \
+               'pull request the owner merged'
     if state.with_state('not_started'):
         return 'remaining tasks wait on dependencies that are not passing; see `list`'
     return 'the queue is empty: add the next task or stop'
@@ -1385,7 +1425,8 @@ def cmd_status(root, args):
         settings = delivery(state)
         approval = 'commit and push need no approval' if settings['autoPublish'] else 'ask before commit and push'
         if settings['mode'] == 'pr':
-            merge = 'merges after the checks pass' if settings['autoMerge'] else 'waits for the owner to merge'
+            merge = {True: 'merges after the checks pass', False: 'waits for the owner to merge',
+                     LOW_RISK: 'merges after the checks pass, or waits for the owner when the task needs a review'}[settings['autoMerge']]
             print(f'delivery: pull requests into {settings["base"]}; {approval}; `done` {merge}')
             elsewhere, held = branches_elsewhere(state), worktree_branches(root, here=state.branch())
             if set(elsewhere) & held:
@@ -1654,7 +1695,10 @@ def cmd_start(root, args):
             raise Refused(f'{task["id"]} waits on {", ".join(waiting)}, which must be passing first')
         notes = begin_work(state, task, fresh=False)
         task['state'], task['blockedReason'] = 'active', None
-        return '\n'.join([f'started {task["id"]}: {task.get("behavior")}', *notes,
+        lines = [f'  accept {index}: {item}' for index, item in enumerate(task.get('acceptance') or [], 1)]
+        lines += ['  must not change: ' + '; '.join(task['keep'])] if task.get('keep') else []
+        lines += [f'  {row}' for row in referenced_rows(state.root, task.get('refs') or [])]
+        return '\n'.join([f'started {task["id"]}: {task.get("behavior")}', *lines, *notes,
                           f'next: implement it, then `verify {task["id"]}`'])
     return transition(root, args.id, change)
 
@@ -1822,6 +1866,8 @@ def cmd_verify(root, args):
         print('  ' + check_line(result))
     if skipped:
         print('  not run, no changed file matches their paths: ' + ', '.join(skipped))
+    if task.get('baseCommit') and state.changed_since(task['baseCommit']) == []:
+        print(f'note: {task["id"]} changed no file. If the behavior already existed, `drop {task["id"]}` instead of proving it')
     if changed:
         print('verification rejected: inputs changed during checks: ' + ', '.join(changed[:5]))
     for result in [result for result in results if result['outcome'] != 'passed'][:2]:
@@ -1860,6 +1906,50 @@ def parse_proof(items, task, checks=None, manual=False):
     return proof
 
 
+def owner_merged(state, task):
+    """The merged pull request of a task the harness did not deliver itself, or None."""
+    root, branch = state.root, task.get('branch')
+    pr = pull_request(root, branch) if branch else None
+    head = (pr or {}).get('headRefOid')
+    if not head or pr.get('state') != 'MERGED':
+        return None
+    if git(root, 'cat-file', '-e', head) is None:  # the owner added commits before merging, and the branch is gone
+        git(root, 'fetch', '--quiet', 'origin', f'refs/pull/{pr["number"]}/head')
+    if task.get('baseCommit') and git(root, 'merge-base', '--is-ancestor', head, task['baseCommit']) is not None:
+        return None  # the task was reopened after that merge
+    if git(root, 'rev-parse', '--verify', '--quiet', f'refs/heads/{branch}') is not None:
+        folder = worktree_of(root, branch)
+        later = git(root, 'diff', '--name-only', '-z', f'{head}...refs/heads/{branch}')
+        if later is None or any(name and not bookkeeping(name) for name in later.split('\0')) \
+                or folder and uncommitted(folder):
+            print(f'note: {pr["url"]} is merged, but {branch} has work that is not in it', file=sys.stderr)
+            return None
+    return pr
+
+
+def close_merged(state, task, pr):
+    """Record what the owner merged, and which checks never passed. The record travels with the next pull request."""
+    passed = {check.get('id') for check in (task.get('evidence') or {}).get('checks') or [] if check.get('outcome') == 'passed'}
+    changed = None
+    if task.get('baseCommit') and git(state.root, 'cat-file', '-e', pr['headRefOid']) is not None:
+        names = git(state.root, 'diff', '--name-only', '--no-renames', '--relative', '-z', f'{task["baseCommit"]}...{pr["headRefOid"]}')
+        changed = None if names is None else [name for name in names.split('\0') if name]
+    missing = [check_id for check_id in run_order(state, task, changed) if check_id not in passed]
+    task['state'], task['blockedReason'] = 'passing', None
+    task['delivery'] = {'mode': 'merged', 'branch': task['branch'], 'url': pr['url']}
+    task['evidence'] = dict(task.get('evidence') or {}, version=3, status='merged', at=now(), doneAt=now(),
+                            taskHash=task_hash(task), notPassed=missing)
+    task.setdefault('notes', []).append(f'{now()[:10]} merged by the owner: {pr["url"]}'
+                                        + (f'; checks without a pass: {", ".join(missing)}' if missing else ''))
+    state.save()
+    print(f'{task["id"]} closed: the owner merged {pr["url"]}')
+    if missing:
+        print(f'checks without a pass: {", ".join(missing)}; run `check {" ".join(missing)}` when they can run')
+    print(f'the record in {TASKS}/ goes with the next pull request')
+    print('next: ' + next_step(state, []))
+    return 0
+
+
 def cmd_done(root, args):
     resumed = merged = False
     with Lock(root) as lock:
@@ -1883,6 +1973,12 @@ def cmd_done(root, args):
                 if uncommitted(root):
                     raise Refused('commit the verified change before resuming delivery')
         else:
+            if task.get('state') in ('active', 'blocked', 'verified') and settings['mode'] == 'pr' and settings['hasOrigin']:
+                git(root, 'fetch', '--quiet', 'origin')
+                state.forget_base()
+                pr = owner_merged(state, task)
+                if pr:
+                    return close_merged(state, task, pr)
             if task.get('state') != 'verified':
                 raise Refused(f'{task["id"]} is {task.get("state")}; `verify {task["id"]}` must pass first')
             proof = parse_proof(args.proof or [f'{key}={value}' for key, value in
@@ -1945,7 +2041,11 @@ def pr_title(task, commits):
     return shorten(title, 72)
 
 
-def pr_body(task, commits, head):
+def weaker_section(weaker):
+    return ['', '## Weaker checks', ''] + [f'- {item}' for item in weaker]
+
+
+def pr_body(task, commits, head, weaker=()):
     """Concise pull request description: summary from commit bodies, plus a short test plan."""
     summary = '\n\n'.join(body for _, body in commits if body) or shorten(task.get('behavior') or '', 200)
     lines = ['## Summary', '', summary]
@@ -1960,11 +2060,13 @@ def pr_body(task, commits, head):
             lines.append(f'- [x] `{"`, `".join(passed)}` passed (`{head[:7]}`)')
         for item in failed:
             lines.append(f'- [ ] {item}')
+    if weaker:
+        lines += weaker_section(weaker)
     return '\n'.join(lines) + '\n'
 
 
 def pull_request(root, branch):
-    shown = gh(root, 'pr', 'view', branch, '--json', 'number,url,state,headRefOid')
+    shown = gh(root, 'pr', 'view', branch, '--json', 'number,url,state,headRefOid,body')
     if shown.returncode != 0:
         return None
     try:
@@ -2023,8 +2125,19 @@ def deliver(root, task_id, settings, resumed, state=None):
         # branches: two branches that both add one file cannot merge.
         added = git(root, 'diff', '--name-only', '--no-renames', '-z', '--diff-filter=A',
                     f'refs/remotes/origin/{base}...HEAD', '--', TASKS) or ''
+        fork = (git(root, 'merge-base', f'refs/remotes/origin/{base}', 'HEAD') or '').strip()
+
+        def record_at(ref, name):
+            return git(root, 'rev-parse', '--verify', '--quiet', f'{ref}:./{name}')
+
+        # The record of a task the owner merged by hand has no pull request of its own left, so it goes along here.
+        # One that changed on the base branch since this branch started would conflict: a later branch takes it.
+        on_base = state.base_states(base) or {}
+        by_owner = {f'{TASKS}/{other["id"]}.json': on_base.get(other['id']) or {} for other in state.tasks if closed_by_owner(other)}
+        closed = {name for name, theirs in by_owner.items() if theirs.get('state') != 'passing'
+                  and record_at(fork, name) == record_at(f'refs/remotes/origin/{base}', name)}
         swept = [] if migrating else [name for name in added.split('\0')
-                                      if name != own and RECORD.fullmatch(name)]
+                                      if name != own and name not in closed and RECORD.fullmatch(name)]
         committed_here = False
         if state.branch() == branch:
             for name in swept:
@@ -2033,17 +2146,17 @@ def deliver(root, task_id, settings, resumed, state=None):
             # own: that one reaches the base branch with its own pull request.
             apart = {f'{TASKS}/{other["id"]}.json' for other in state.tasks if other is not task and other.get('branch')
                      and (other.get('state') in ('active', 'blocked', 'verified') or unmerged(state, other))}
+            apart |= by_owner.keys() - closed
             if migrating:
                 git(root, 'add', '-A', '--', TASKS)
             else:  # `git add -A` may have committed such an edit on this branch: the pull request leaves it out
-                fork = (git(root, 'merge-base', f'refs/remotes/origin/{base}', 'HEAD') or '').strip()
                 for name in (git(root, 'diff', '--name-only', '--no-renames', '-z', '--diff-filter=M',
                                  f'refs/remotes/origin/{base}...HEAD', '--', TASKS) or '').split('\0'):
                     if name in apart:
                         git_or_refuse(root, 'reset', '--quiet', fork, '--', name)
             staged_names = {name for name in (git(root, 'diff', '--name-only', '-z', '--', TASKS) or '').split('\0')
                             if name and name not in apart}
-            staged_names.add(own)
+            staged_names |= {own} | closed
             git_or_refuse(root, 'add', '--', *sorted(staged_names))
             if git(root, 'ls-files', '--error-unmatch', LEGACY_TASKS) is not None:
                 git_or_refuse(root, 'add', '-A', '--', LEGACY_TASKS)
@@ -2075,7 +2188,7 @@ def deliver(root, task_id, settings, resumed, state=None):
         body = root / RUNS / f'{task_id}-pull-request.md'
         body.parent.mkdir(parents=True, exist_ok=True)
         commits = task_commits(root, base, branch)
-        body.write_text(pr_body(task, commits, head), encoding='utf-8')
+        body.write_text(pr_body(task, commits, head, weakened(state, task)), encoding='utf-8')
         created = gh(root, 'pr', 'create', '--base', base, '--head', branch, '--title', pr_title(task, commits),
                      '--body-file', str(body))
         if created.returncode != 0:
@@ -2088,6 +2201,16 @@ def deliver(root, task_id, settings, resumed, state=None):
             return 1
     print(f'pull request: {pr["url"]}')
     if pr.get('state') != 'MERGED':
+        unsaid = [item for item in weakened(state, task) if f'- {item}' not in (pr.get('body') or '').splitlines()]
+        if unsaid:  # the checks got weaker after the pull request was opened
+            body = root / RUNS / f'{task_id}-pull-request.md'
+            body.parent.mkdir(parents=True, exist_ok=True)
+            body.write_text('\n'.join([(pr.get('body') or '').rstrip(), *weaker_section(unsaid)]) + '\n', encoding='utf-8')
+            edited = gh(root, 'pr', 'edit', str(pr['number']), '--body-file', str(body))
+            if edited.returncode != 0:
+                print(f'could not add the weaker checks to the pull request: {(edited.stderr or edited.stdout).strip()[-400:]}')
+                print(f'next: fix that, then `done {task_id}` again')
+                return 1
         outcome, checks = wait_for_checks(root, pr['number'], settings)
         if outcome == 'error':
             print(f'could not read the checks: {checks}')
@@ -2116,9 +2239,11 @@ def deliver(root, task_id, settings, resumed, state=None):
             raise Refused(f'fresh verification needed before merge: {reason}')
         if pr.get('headRefOid') != head:
             raise Refused('pull request head differs from the verified branch')
-        if not settings['autoMerge']:
-            print('checks passed; waiting for the owner to merge (autoMerge is not authorized)')
-            return 1
+        if not may_merge(current, current.task(task_id), settings):
+            ready = current.ready()
+            print('checks passed; waiting for the owner to merge')
+            print('next: tell the user' + (f', then `start {ready[0]["id"]}`' if ready else f'; `done {task_id}` again after the merge'))
+            return 0
         attempt = gh(root, 'pr', 'merge', str(pr['number']), f'--{settings["merge"]}', '--delete-branch',
                      '--match-head-commit', head)
         # the exit code is not the answer: a merge queue exits 0 without merging, and gh can fail after merging
@@ -2130,6 +2255,15 @@ def deliver(root, task_id, settings, resumed, state=None):
                   f'verify and `done`; a merge queue or new checks need `done {task_id}` again later')
             return 1
     return finish_merge(root, task_id, branch, base, pr['url'], pr.get('headRefOid'), common_dir=common_dir)
+
+
+def may_merge(state, task, settings):
+    """Whether `done` may merge without the owner. A task cannot give itself that right."""
+    weaker = weakened(state, task)
+    if not settings['autoMerge'] or AUTO_MERGE_ON in weaker:
+        return False
+    return settings['autoMerge'] is True or not (
+        task.get('review') or (task.get('evidence') or {}).get('review') or weaker or risky_paths(state, task) != [])
 
 
 def finish_merge(root, task_id, branch, base, url, merged_head, common_dir=None):
@@ -2236,8 +2370,68 @@ def risky_paths(state, task):
     return None if changed is None else [name for name in changed if matches(name, patterns)]
 
 
+AUTO_MERGE_ON = 'automatic merge turned on'
+
+
+def weakened(state, task):
+    """How the task made its own checks weaker since it started. New checks and tests are not listed."""
+    base = task.get('baseCommit')
+    if not base or not state.is_git():
+        return []
+    if base not in state._weakened:
+        settings = delivery(state)
+        # after `git merge origin/main` the branch also holds what others changed: compare with what was merged in
+        fork = (git(state.root, 'merge-base', 'HEAD', f'refs/remotes/origin/{settings["base"]}') or '').strip() \
+            if settings['mode'] == 'pr' else ''
+        state._weakened[base] = _weakened(state, fork or base)
+    return state._weakened[base]
+
+
+def _weakened(state, base):
+    # ponytail: tests are counted, so a test replaced by a weaker one is not seen; compare test names if that happens
+    parsed = _parse_diff(state.root, base, untracked=state.untracked())
+    gone = parsed[1] - sum(1 for _, _, text in code_lines(state.root, parsed[0]) if NEW_TEST.search(text)) if parsed else 0
+    found = [f'{gone} tests removed'] if gone > 0 else []
+    if 'scripts/harness.py' in (state.changed_since(base) or []):
+        found.append('scripts/harness.py changed')
+
+    def before(name):
+        try:
+            value = json.loads(git(state.root, 'show', f'{base}:./{name}') or '{}')
+        except ValueError:
+            value = {}
+        return value if isinstance(value, dict) else {}
+
+    old, checks = before(CONFIG), state.checks()
+    for check in old.get('checks') or []:
+        if not check.get('required'):
+            continue
+        now_ = checks.get(check.get('id')) or {}
+        if not now_.get('required'):
+            found.append(f'check {check.get("id")} is no longer required')
+        elif any(now_.get(key) != check.get(key) for key in ('argv', 'cwd', 'paths')):
+            found.append(f'check {check["id"]} has another command or other paths')
+        else:
+            try:
+                folder, script = package_command(state.root, now_) or (None, None)
+            except Refused:  # `verify` reports a command that cannot run
+                continue
+            if folder:
+                manifest = (folder / 'package.json').relative_to(state.root).as_posix()
+                earlier = (before(manifest).get('scripts') or {}).get(script)
+                if earlier and earlier != read_json(folder / 'package.json')['scripts'][script]:
+                    found.append(f'check {check["id"]} runs another script in {manifest}')
+    left = (state.config.get('review') or {}).get('paths') or []
+    found += [f'review path {path} removed' for path in (old.get('review') or {}).get('paths') or [] if path not in left]
+    merge = delivery(state)['autoMerge']
+    if old and merge and merge != (old.get('delivery') or {}).get('autoMerge') and (old.get('delivery') or {}).get('autoMerge') is not True:
+        found.append(AUTO_MERGE_ON)
+    return found
+
+
 def needs_review(state, task):
-    return bool(task.get('review') or task.get('state') in ('active', 'verified') and risky_paths(state, task) != [])
+    return bool(task.get('review') or task.get('state') in ('active', 'verified')
+                and (risky_paths(state, task) != [] or weakened(state, task)))
 
 
 def review_hash(state, task):
@@ -2248,8 +2442,9 @@ def review_hash(state, task):
         return state.files_hash()
     patterns = (state.config.get('review') or {}).get('paths') or []
     scope = [name for name in changed if matches(name, patterns)] if patterns else []
-    scope = scope or changed
-    return digest({name: state.file_digest(name) for name in scope})
+    covered = {name: state.file_digest(name) for name in scope or changed}
+    weaker = weakened(state, task)
+    return digest(dict(covered, weakened=weaker) if weaker else covered)
 
 
 def review_passed(state, task):
@@ -2269,8 +2464,11 @@ def review_line(state, task):
 
 def review_step(state, task):
     risky = risky_paths(state, task)
+    weaker = weakened(state, task)
     why = 'review paths are set and the changed files cannot be read' if risky is None \
-        else f'{risky[0]} is on a review path' if risky else 'the task asks for one'
+        else f'{risky[0]} is on a review path' if risky else 'the task asks for one' if task.get('review') or not weaker else ''
+    if weaker:
+        why += ('; ' if why else '') + 'the task weakens its own checks: ' + ', '.join(weaker)
     again = ' The earlier reviewer can check only what changed since.' if (task.get('evidence') or {}).get('review') else ''
     return (f'get an independent review ({why}): a reviewer that did not write the code reads `show {task["id"]}` '
             f'and the diff, then records `review {task["id"]} --pass|--fail --summary "file:line: problem"`. It fails '
@@ -2460,7 +2658,7 @@ def parser():
             (['--accept'], dict(many, help='acceptance criterion (repeat)')),
             (['--check'], dict(many, help='check id from docs/config.json (repeat)')),
             (['--after'], dict(many, help='task id this depends on (repeat)')),
-            (['--ref'], dict(many, help='related id in docs, e.g. R-2 or A-1 (repeat)')),
+            (['--ref'], dict(many, help='related id in docs, e.g. INV-1 or Q-1 (repeat)')),
             (['--keep'], dict(many, help=keep_help)),
             (['--review'], {'action': 'store_true', 'help': 'require an independent review before done, also when '
                                                             'the task changes no review path of docs/config.json'}))

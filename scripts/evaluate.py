@@ -22,6 +22,8 @@ MUTATIONS = [
      'test_generated.GeneratedProbe.test_delivery_commit_runs_precommit_hooks'),
     ('unbound-task-constraints', 'if version >= 3:', 'if False:',
      'test_audit.EvidenceAudit.test_all_task_constraints_invalidate_verification'),
+    ('weakened-checks', 'or weakened(state, task)))', '))',
+     'test_harness.RunnerTest.test_a_task_that_weakens_its_own_checks_needs_a_review'),
 ]
 
 
